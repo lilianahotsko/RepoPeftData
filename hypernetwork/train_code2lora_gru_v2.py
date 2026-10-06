@@ -158,13 +158,13 @@ def train_one_repo(
     per_step_input: str = "diff",
     rng: random.Random,
     task_to_idx: Optional[Dict[str, int]] = None,
-) -> Tuple[float, int, int]:
+) -> Tuple[float, int, int, Dict[str, int]]:
     """One pass over the chronological commit list of a single repo.
 
-    Returns (sum_loss, n_tokens, n_qna_examples).
+    Returns (sum_loss, n_tokens, n_qna_examples, examples_per_task).
     """
     if not rows:
-        return 0.0, 0, 0
+        return 0.0, 0, 0, {}
 
     base_model.eval()
     head.train(); gru.train()
@@ -176,6 +176,9 @@ def train_one_repo(
     sum_loss = 0.0
     n_tokens = 0
     n_examples = 0
+    # Per-task example counts: the only in-run evidence that every task index
+    # is actually receiving gradient, which matters over a multi-day run.
+    task_counts: Dict[str, int] = {}
     steps_since_detach = 0
 
     for t, row in enumerate(rows):
@@ -199,8 +202,16 @@ def train_one_repo(
                 h = _bptt_detach(h)
                 steps_since_detach = 0
             continue
-        if len(pairs) > max_qna_per_commit:
-            pairs = rng.sample(pairs, max_qna_per_commit)
+        # The cap applies PER TASK, not to the union. On a commit carrying both
+        # assert_rhs and qa QnAs the two tasks would otherwise compete for the
+        # same `max_qna_per_commit` slots, dropping each task's exposure below
+        # what it gets in its own single-task run.
+        pairs_by_task = {}
+        for task_name, task_pairs in _by_task(pairs).items():
+            if len(task_pairs) > max_qna_per_commit:
+                task_pairs = rng.sample(task_pairs, max_qna_per_commit)
+            pairs_by_task[task_name] = task_pairs
+        n_sampled = sum(len(v) for v in pairs_by_task.values())
 
         # ctx = output_norm(h_T)  -- gru.output_norm matches eval path.
         ctx = gru.output_norm(h[-1])
@@ -209,7 +220,7 @@ def train_one_repo(
         # Multi-task: inject a task-conditioned adapter per task group so a
         # single commit can train several tasks. Single-task runs collapse to
         # one group with task_id=None (identical to the original behaviour).
-        for task_name, task_pairs in _by_task(pairs).items():
+        for task_name, task_pairs in pairs_by_task.items():
             tid = task_to_idx.get(task_name) if task_to_idx else None
             head_out = head(ctx, task_id=tid)
             inject_lora_weights(base_model, specs, head_out, batch_index=0)
@@ -241,14 +252,16 @@ def train_one_repo(
             steps_since_detach = 0
             sum_loss += repo_loss
             n_tokens += repo_tokens
-            n_examples += len(pairs)
+            n_examples += n_sampled
+            for task_name, task_pairs in pairs_by_task.items():
+                task_counts[task_name] = task_counts.get(task_name, 0) + len(task_pairs)
         else:
             steps_since_detach += 1
             if steps_since_detach >= bptt_window:
                 h = _bptt_detach(h)
                 steps_since_detach = 0
 
-    return sum_loss, n_tokens, n_examples
+    return sum_loss, n_tokens, n_examples, task_counts
 
 
 # ---------------------------------------------------------------------------
@@ -304,12 +317,20 @@ def evaluate_suite(
             pairs = qnas_by_key.get((row.repo_id, row.commit_sha), [])
             if not pairs or not score_this:
                 continue
-            if len(pairs) > max_qna_per_commit:
-                pairs = pairs[:max_qna_per_commit]
+            # Per-task eval cap (first <=N per task per commit), mirroring the
+            # per-task training cap. Capping the union instead would let the
+            # task listed first in the parquet fill every slot, so the primary
+            # eval loss -- and therefore checkpoint selection -- could end up
+            # blind to the other task.
+            pairs_by_task = {
+                t: (tp[:max_qna_per_commit] if len(tp) > max_qna_per_commit else tp)
+                for t, tp in _by_task(pairs).items()
+            }
+            n_scored_qnas = sum(len(v) for v in pairs_by_task.values())
             ctx = gru.output_norm(h[-1])
             commit_loss = 0.0
             commit_tokens = 0
-            for task_name, task_pairs in _by_task(pairs).items():
+            for task_name, task_pairs in pairs_by_task.items():
                 tid = task_to_idx.get(task_name) if task_to_idx else None
                 head_out = head(ctx, task_id=tid)
                 inject_lora_weights(base_model, specs, head_out, batch_index=0)
@@ -334,11 +355,11 @@ def evaluate_suite(
                     "in_repo_split": row.in_repo_split,
                     "loss": commit_loss / commit_tokens,
                     "n_tokens": commit_tokens,
-                    "n_qnas": len(pairs),
+                    "n_qnas": n_scored_qnas,
                 })
                 total_loss += commit_loss
                 total_tokens += commit_tokens
-                total_qna += len(pairs)
+                total_qna += n_scored_qnas
     return {
         "suite": suite_name,
         "n_repos": len(repos),
@@ -568,10 +589,11 @@ def main() -> None:
     repo_ids = sorted(train_by_repo.keys())
     t0 = time.time()
     repos_done = 0
+    run_task_counts: Dict[str, int] = {}
     for epoch in range(args.epochs):
         rng.shuffle(repo_ids)
         for ri, r in enumerate(repo_ids):
-            sum_loss, ntok, nex = train_one_repo(
+            sum_loss, ntok, nex, task_counts = train_one_repo(
                 rows=train_by_repo[r],
                 qnas_by_key=train_qnas,
                 gru=gru, head=head, base_model=base_model,
@@ -587,11 +609,15 @@ def main() -> None:
                 task_to_idx=task_to_idx,
             )
             repos_done += 1
+            for task_name, n in task_counts.items():
+                run_task_counts[task_name] = run_task_counts.get(task_name, 0) + n
             avg = sum_loss / max(ntok, 1) if ntok else 0.0
             elapsed = (time.time() - t0) / 60
+            by_task = " ".join(f"{k}={v}" for k, v in sorted(run_task_counts.items()))
             print(f"[ep{epoch} repo{ri+1}/{len(repo_ids)}={r}] "
                   f"loss={avg:.4f} tok={ntok} ex={nex} "
-                  f"lr={sched.get_last_lr()[0]:.2e} elapsed={elapsed:.1f}m",
+                  f"lr={sched.get_last_lr()[0]:.2e} elapsed={elapsed:.1f}m "
+                  f"| cumulative ex by task: {by_task}",
                   flush=True)
 
             if args.eval_every_repos and repos_done % args.eval_every_repos == 0:

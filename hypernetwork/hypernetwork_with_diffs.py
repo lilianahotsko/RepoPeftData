@@ -429,7 +429,9 @@ def main() -> None:
                 continue
             ctx = torch.from_numpy(sample["embedding"]).to(device).unsqueeze(0)
 
-            qnas = sample["qnas"]
+            # The shared dataset groups QnAs by task; this V1 hypernet has no
+            # task conditioning, so flatten back to one list.
+            qnas = [q for qs in sample["qnas_by_task"].values() for q in qs]
             prefixes = [q["prefix"] for q in qnas]
             targets = [q["target"] for q in qnas]
             micro_batches: List[Dict[str, torch.Tensor]] = []

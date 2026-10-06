@@ -765,3 +765,84 @@ gpt-5.4 primary + gpt-5.4-mini secondary, correctness 0/1/2 + grounding 0/1.
 - Caveat: references written by gpt-5.4-mini with the diff visible; strict
   reference-based judging. Framing notes in `human_eval/README.md`.
 
+---
+
+## 2026-09-30 — Single-stage joint multi-task checkpoints (Evo + Static)
+
+Every multi-task checkpoint so far was a **two-stage** finetune on top of the
+single-task assertion checkpoint (`c2l_evo_multitask`, `_v2`, `_rehearsal`,
+`_v3`). These two runs instead train from scratch on the **union of the two
+original training sets**, in one stage, so `assert_rhs` and `qa` are learned
+jointly rather than sequentially.
+
+| # | Job | What | Account | Time |
+|---|-----|------|---------|------|
+| A | 22980189 | `train_c2l_evo_multitask_joint.sh` → `c2l_evo_multitask_joint` (GRU, 3ep, lr 5e-5, h1024/g2048) | rrg-yuntian_gpu | 48:00:00 |
+| B | 22980192 | `train_c2l_static_multitask_joint.sh` → `c2l_static_multitask_joint` (static, 3ep, lr 1e-4, h1024) | rrg-yuntian_gpu | 06:00:00 |
+
+Neither passes `--init-checkpoint`; both pass `--tasks assert_rhs qa --task-dim 64`.
+
+### Combined training sets
+
+Built with the existing `create_dataset/build_multitask_qna.py` (stamps the
+`task` column, filters the train shard to `in_repo_split == train`):
+
+| run | assert_rhs source | rows | qa source | rows | combined |
+|---|---|---:|---|---:|---:|
+| Evo    | `commit_parquet_hf_smartcap/qna/train.parquet` | 215,129 | `qna_qa_hf_v2/qna/train.parquet` | 89,206 | 304,335 over 45,648 commits (4,846 carry both) |
+| Static | `code2lora_snapshots_hf/qna/train.parquet` (anchors) | 44,149 | same | 89,206 | 133,355 written; trainer uses the 6,613 qa rows at an anchor |
+
+The static trainer keys QnAs by `(repo_id, anchor_sha)`, so the qa side
+self-filters to the 6,613 rows landing on one of the 400 anchors (369 of them).
+That is correct, not a shortcut: a qa prefix is a bare question ("What is the
+main purpose of this commit?"), so it is only answerable at its own commit and
+the anchor embedding describes no other commit.
+
+### Per-task QnA cap (code change)
+
+Both trainers capped QnAs per commit/snapshot on the **union** of tasks, which
+lets one task crowd out the other. The cap is now applied per task, in training
+and in eval (an eval cap on the union would let whichever task is listed first
+in the parquet fill every slot, leaving the primary eval loss — and so
+checkpoint selection — blind to the other task). Measured per-epoch exposure on
+the combined evo set at cap 8:
+
+- shared cap: 199,427 `assert_rhs` + 31,697 `qa`
+- per-task cap: 215,129 `assert_rhs` + 39,766 `qa`
+
+So `assert_rhs` keeps exactly the exposure of its single-task run for ~10% more
+examples. It matters more for static, where ~110 assertions per anchor would
+otherwise squeeze qa to ~890 examples/epoch instead of ~5,900.
+
+`train_code2lora_static_v2.py` had no task plumbing at all and gained `--tasks`
+/ `--task-dim`, a task-aware `_group_qnas_by_key`, per-task `head(ctx, task_id)`
+calls, and `tasks`/`task_to_idx` in the checkpoint. `Code2LoRAHead` already
+supported `num_tasks`/`task_dim`, so the head itself is unchanged. Both trainers
+now log `cumulative ex by task:` so per-task exposure is auditable mid-run.
+
+### Validation
+
+- Head-level gradient check (job 22979257): with `num_tasks=2`, both
+  `task_embedding` rows receive non-zero gradient (norms 0.1239 / 0.1241), the
+  two task ids produce different adapters, and a single-task head is unchanged
+  (`num_tasks=0`, `trunk_in=2048`).
+- Evo smoke (22979298, 5 repos / 1 epoch): finished clean at
+  `cumulative ex by task: assert_rhs=1311 qa=456` — all 1,311 assertions plus
+  456 of the 1,076 qa rows, matching the cap arithmetic (qa commits hold ~18
+  rows, capped at 8).
+- Static smoke (22979038): `assert_rhs=80 qa=79` over 5 anchors, i.e. the full
+  16-per-task cap for both, vs the ~2-3 qa/repo a shared cap would have given.
+
+### Output location
+
+`/scratch` is over its 1 TB quota (1.7 TB used; `TRAINING_CHECKPOINTS` alone is
+1.2 TB), so writes there fail outright. Both scripts read inputs from
+`$SCRATCH` but send everything they write to the project allocation via a single
+`OUT_ROOT` knob (default `/project/def-yuntian/lhotsko`):
+
+- built qna dirs: `$OUT_ROOT/REPO_DATASET/qna_multitask_{evo,static}_joint`
+  (139 MB / 81 MB)
+- checkpoints: `$OUT_ROOT/TRAINING_CHECKPOINTS/CODE2LORA_{GRU,STATIC}/<suffix>`
+
+Scratch still needs a cleanup pass before anything else writes there.
+

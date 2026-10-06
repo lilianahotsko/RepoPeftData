@@ -331,10 +331,11 @@ def main() -> None:
     repo_ids = sorted(train_by_repo.keys())
     t0 = time.time()
     repos_done = 0
+    run_task_counts: Dict[str, int] = {}
     for epoch in range(args.epochs):
         rng.shuffle(repo_ids)
         for ri, r in enumerate(repo_ids):
-            sum_loss, ntok, nex = train_one_repo(
+            sum_loss, ntok, nex, task_counts = train_one_repo(
                 rows=train_by_repo[r],
                 qnas_by_key=train_qnas,
                 gru=gru, head=head, base_model=base_model,
@@ -348,11 +349,15 @@ def main() -> None:
                 rng=rng,
             )
             repos_done += 1
+            for task_name, n in task_counts.items():
+                run_task_counts[task_name] = run_task_counts.get(task_name, 0) + n
             avg = sum_loss / max(ntok, 1) if ntok else 0.0
             elapsed = (time.time() - t0) / 60
+            by_task = " ".join(f"{k}={v}" for k, v in sorted(run_task_counts.items()))
             print(f"[ep{epoch} repo{ri+1}/{len(repo_ids)}={r}] "
                   f"loss={avg:.4f} tok={ntok} ex={nex} "
-                  f"lr={sched.get_last_lr()[0]:.2e} elapsed={elapsed:.1f}m",
+                  f"lr={sched.get_last_lr()[0]:.2e} elapsed={elapsed:.1f}m "
+                  f"| cumulative ex by task: {by_task}",
                   flush=True)
 
             if args.eval_every_repos and repos_done % args.eval_every_repos == 0:

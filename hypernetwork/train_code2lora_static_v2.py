@@ -96,8 +96,8 @@ class StaticSnapshotDataset(Dataset):
     """One example = one (repo, snapshot) with its associated QnAs.
 
     Iteration order is shuffled per epoch; within an iteration the LM loss is
-    computed on up to ``max_qna_per_snapshot`` QnAs (randomly sub-sampled when
-    the repo has more).
+    computed on up to ``max_qna_per_snapshot`` QnAs **per task** (randomly
+    sub-sampled when the repo has more).
     """
 
     def __init__(
@@ -126,13 +126,19 @@ class StaticSnapshotDataset(Dataset):
         pairs = list(self.qnas.get((r, sha), []))
         if not pairs:
             return None
-        if len(pairs) > self.max_qna:
-            pairs = self.rng.sample(pairs, self.max_qna)
+        # The cap applies PER TASK, not to the union. An anchor carries ~110
+        # assert_rhs QnAs but only ~18 qa ones, so a shared cap would crowd qa
+        # down to a couple of examples per repo per epoch.
+        qnas_by_task: Dict[str, List[Dict[str, str]]] = {}
+        for task_name, task_pairs in _by_task(pairs).items():
+            if len(task_pairs) > self.max_qna:
+                task_pairs = self.rng.sample(task_pairs, self.max_qna)
+            qnas_by_task[task_name] = task_pairs
         return {
             "repo_id": r,
             "commit_sha": sha,
             "embedding": snap["emb"],
-            "qnas": pairs,
+            "qnas_by_task": qnas_by_task,
         }
 
 
@@ -198,6 +204,7 @@ def evaluate_suite(
     max_seq_len: int = 1024,
     lm_micro_batch: int = 4,
     max_qna_per_snapshot: int = 32,
+    task_to_idx: Optional[Dict[str, int]] = None,
 ) -> Dict[str, float]:
     """Token-level avg cross-entropy across every (snapshot, qna) we have."""
     base_model.eval()
@@ -209,25 +216,38 @@ def evaluate_suite(
         pairs = qnas_by_key.get((sr.repo_id, sr.commit_sha))
         if not pairs:
             continue
-        if len(pairs) > max_qna_per_snapshot:
-            pairs = pairs[:max_qna_per_snapshot]
+        # Per-task eval cap (first <=N per task), mirroring the training cap.
+        # Capping the union instead would let whichever task is listed first in
+        # the parquet fill every slot, leaving the primary eval loss -- and so
+        # checkpoint selection -- blind to the other task.
+        pairs_by_task = {
+            t: (tp[:max_qna_per_snapshot] if len(tp) > max_qna_per_snapshot else tp)
+            for t, tp in _by_task(pairs).items()
+        }
         ctx = torch.from_numpy(sr.repo_state_embedding).to(device).unsqueeze(0)
-        head_out = head(ctx)
-        inject_lora_weights(base_model, specs, head_out, batch_index=0)
-        prefixes = [p["prefix"] for p in pairs]
-        targets = [p["target"] for p in pairs]
-        for i in range(0, len(prefixes), lm_micro_batch):
-            j = min(i + lm_micro_batch, len(prefixes))
-            batch = _tokenize_lm_batch(tokenizer, prefixes[i:j], targets[i:j],
-                                       max_seq_len=max_seq_len)
-            if not batch:
-                continue
-            batch = {k: v.to(device) for k, v in batch.items()}
-            out = base_model(**batch)
-            loss = out.loss
-            ntok = (batch["labels"] != -100).sum().item()
-            total_loss += loss.item() * ntok
-            total_tokens += ntok
+        for task_name, task_pairs in pairs_by_task.items():
+            # task_to_idx=None means single-task: call the head exactly as
+            # before, so callers that reuse this helper with a hypernet that
+            # has no task_id parameter (hypernetwork_with_diffs) still work.
+            if task_to_idx:
+                head_out = head(ctx, task_id=task_to_idx.get(task_name))
+            else:
+                head_out = head(ctx)
+            inject_lora_weights(base_model, specs, head_out, batch_index=0)
+            prefixes = [p["prefix"] for p in task_pairs]
+            targets = [p["target"] for p in task_pairs]
+            for i in range(0, len(prefixes), lm_micro_batch):
+                j = min(i + lm_micro_batch, len(prefixes))
+                batch = _tokenize_lm_batch(tokenizer, prefixes[i:j], targets[i:j],
+                                           max_seq_len=max_seq_len)
+                if not batch:
+                    continue
+                batch = {k: v.to(device) for k, v in batch.items()}
+                out = base_model(**batch)
+                loss = out.loss
+                ntok = (batch["labels"] != -100).sum().item()
+                total_loss += loss.item() * ntok
+                total_tokens += ntok
         n_snap += 1
     avg = total_loss / max(total_tokens, 1)
     return {"eval_loss": avg, "n_snapshots": n_snap, "n_tokens": total_tokens}
@@ -248,11 +268,20 @@ def _anchor_map_from_train(snap_rows) -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def _by_task(pairs: List[Dict[str, str]]) -> Dict[str, List[Dict[str, str]]]:
+    """Group a snapshot's QnA pairs by their task id (preserving order)."""
+    out: Dict[str, List[Dict[str, str]]] = {}
+    for p in pairs:
+        out.setdefault(p.get("task", "assert_rhs"), []).append(p)
+    return out
+
+
 def _group_qnas_by_key(rows) -> Dict[Tuple[str, str], List[Dict[str, str]]]:
     out: Dict[Tuple[str, str], List[Dict[str, str]]] = {}
     for qr in rows:
         out.setdefault((qr.repo_id, qr.commit_sha), []).append({
             "prefix": qr.prefix, "target": qr.target,
+            "task": getattr(qr, "task", "assert_rhs"),
         })
     return out
 
@@ -270,6 +299,12 @@ def main() -> None:
     # head hyperparameters
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--alpha", type=float, default=32.0)
+    ap.add_argument("--tasks", nargs="+", default=["assert_rhs"],
+                    help="Task ids in stable index order. >1 enables the "
+                         "task-conditioned (multi-task) head; the QnA parquet's "
+                         "'task' column selects each example's task.")
+    ap.add_argument("--task-dim", type=int, default=64,
+                    help="Task-embedding width when multi-task is enabled.")
     ap.add_argument("--head-hidden-dim", type=int, default=1024)
 
     # optim
@@ -375,11 +410,19 @@ def main() -> None:
           f"{len(type_dims)} types: {sorted(type_dims)}", flush=True)
     replace_with_lora(base_model, specs, rank=args.rank, alpha=args.alpha)
 
+    # Multi-task: more than one task id enables the head's task embedding.
+    # A single task keeps num_tasks=0 -> byte-identical to the original head.
+    task_to_idx = {t: i for i, t in enumerate(args.tasks)}
+    num_tasks = len(args.tasks) if len(args.tasks) > 1 else 0
+    if num_tasks:
+        print(f"  multi-task head: {args.tasks} -> {task_to_idx}", flush=True)
     head = Code2LoRAHead(
         input_dim=train_snap[0].repo_state_embedding.shape[0],
         type_dims=type_dims,
         hidden_dim=args.head_hidden_dim,
         rank=args.rank,
+        num_tasks=num_tasks,
+        task_dim=args.task_dim,
     ).to(device)
 
     # ---- Optim ----
@@ -414,6 +457,9 @@ def main() -> None:
     best_eval = float("inf")
     global_step = 0
     t0 = time.time()
+    # Per-task example counts: the only in-run evidence that every task index is
+    # actually receiving gradient.
+    run_task_counts: Dict[str, int] = {}
     for epoch in range(args.epochs):
         order = list(range(len(ds)))
         random.shuffle(order)
@@ -427,17 +473,23 @@ def main() -> None:
             # ctx is a tiny (1, 2048) embedding -- moved to device once.
             ctx = torch.from_numpy(sample["embedding"]).to(device).unsqueeze(0)
 
-            qnas = sample["qnas"]
-            prefixes = [q["prefix"] for q in qnas]
-            targets = [q["target"] for q in qnas]
-            # Pre-tokenize all micro-batches for this snapshot.
-            micro_batches: List[Dict[str, torch.Tensor]] = []
-            for i in range(0, len(prefixes), args.lm_micro_batch):
-                j = min(i + args.lm_micro_batch, len(prefixes))
-                b = _tokenize_lm_batch(tokenizer, prefixes[i:j], targets[i:j],
-                                       max_seq_len=args.max_seq_len)
-                if b:
-                    micro_batches.append({k: v.to(device) for k, v in b.items()})
+            # Pre-tokenize all micro-batches for this snapshot. Each one is
+            # tagged with the task id it must be run under, so a snapshot
+            # carrying several tasks trains them all against the same ctx.
+            micro_batches: List[Tuple[Optional[int], Dict[str, torch.Tensor]]] = []
+            for task_name, task_qnas in sample["qnas_by_task"].items():
+                tid = task_to_idx.get(task_name) if num_tasks else None
+                run_task_counts[task_name] = \
+                    run_task_counts.get(task_name, 0) + len(task_qnas)
+                prefixes = [q["prefix"] for q in task_qnas]
+                targets = [q["target"] for q in task_qnas]
+                for i in range(0, len(prefixes), args.lm_micro_batch):
+                    j = min(i + args.lm_micro_batch, len(prefixes))
+                    b = _tokenize_lm_batch(tokenizer, prefixes[i:j], targets[i:j],
+                                           max_seq_len=args.max_seq_len)
+                    if b:
+                        micro_batches.append(
+                            (tid, {k: v.to(device) for k, v in b.items()}))
             if not micro_batches:
                 continue
             n_tok_seen = 0
@@ -452,8 +504,8 @@ def main() -> None:
             # the end of the snapshot consumes the accumulated grad. This is
             # the same accumulation pattern as DataParallel / grad-accum
             # training, just expressed inside one Python loop.
-            for batch in micro_batches:
-                head_out = head(ctx)
+            for tid, batch in micro_batches:
+                head_out = head(ctx, task_id=tid)
                 inject_lora_weights(base_model, specs, head_out, batch_index=0)
                 out = base_model(**batch)
                 ntok = (batch["labels"] != -100).sum().item()
@@ -477,9 +529,11 @@ def main() -> None:
             if it % max(1, args.log_every_iters) == 0:
                 avg = running_loss / max(running_n, 1)
                 elapsed = (time.time() - t0) / 60
+                by_task = " ".join(f"{k}={v}" for k, v in sorted(run_task_counts.items()))
                 print(f"[ep{epoch} it{it}/{len(order)} step{global_step}] "
                       f"loss={avg:.4f} lr={sched.get_last_lr()[0]:.2e} "
-                      f"elapsed={elapsed:.1f}m", flush=True)
+                      f"elapsed={elapsed:.1f}m "
+                      f"| cumulative ex by task: {by_task}", flush=True)
                 running_loss = 0.0
                 running_n = 0
 
@@ -518,11 +572,16 @@ def main() -> None:
 def _save_ckpt(out_dir: Path, head: Code2LoRAHead, type_dims, args,
                name: str = "latest") -> Path:
     out = out_dir / f"head.{name}.pt"
+    tasks = list(getattr(args, "tasks", ["assert_rhs"]))
     torch.save({
         "state_dict": head.state_dict(),
         "config": head.config_dict(),
         "type_dims": type_dims,
         "args": vars(args),
+        # Stable task index map, so loaders don't have to re-derive it from
+        # `args` to know which task id each head index corresponds to.
+        "tasks": tasks,
+        "task_to_idx": {t: i for i, t in enumerate(tasks)},
     }, out)
     return out
 
@@ -530,6 +589,7 @@ def _save_ckpt(out_dir: Path, head: Code2LoRAHead, type_dims, args,
 def _do_eval(args, base_model, head, specs, tokenizer, eval_suites, device,
              out_dir, metrics_log, *, best_eval_ref, global_step, epoch,
              end_of_epoch: bool = False) -> None:
+    task_to_idx = {t: i for i, t in enumerate(getattr(args, "tasks", ["assert_rhs"]))}
     suite_metrics: Dict[str, Dict[str, float]] = {}
     for name, suite in eval_suites.items():
         m = evaluate_suite(
@@ -539,6 +599,7 @@ def _do_eval(args, base_model, head, specs, tokenizer, eval_suites, device,
             max_seq_len=args.max_seq_len,
             lm_micro_batch=args.lm_micro_batch,
             max_qna_per_snapshot=args.max_qna_per_snapshot,
+            task_to_idx=task_to_idx if len(task_to_idx) > 1 else None,
         )
         suite_metrics[name] = m
         print(f"  [eval {name}] step={global_step} loss={m['eval_loss']:.4f} "
