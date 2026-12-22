@@ -165,9 +165,13 @@ def _load_v2_gru_ckpt(
         rank=rank,
         num_tasks=num_tasks,
         task_dim=task_dim,
+        n_layers=int(head_cfg.get("n_layers", 0)),
+        per_layer=bool(head_cfg.get("per_layer", False)),
+        base_rank=int(head_cfg.get("base_rank", 0)),
     ).to(device)
     head.load_state_dict(state["head_state"])
     head.eval()
+    rank = head.lora_rank
 
     # CommitGRU
     gru = CommitGRU(
@@ -343,12 +347,74 @@ def evaluate_suite(
     method_label: str = "code2lora_gru",
     per_step_input: str = "diff",
     task_to_idx: Optional[Dict[str, int]] = None,
+    ctx_mode: str = "own",
+    geometry_out: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Walk every repo in the suite, step the GRU per commit, score QnAs."""
+    """Walk every repo in the suite, step the GRU per commit, score QnAs.
+
+    ``ctx_mode`` (conditioning ablation; "own" is the normal evaluation):
+    "frozen" keeps the repo's state after its first commit for all commits,
+    "swap" uses another repo's state at the same relative history position
+    (sorted repo i -> repo (i + n//2) mod n), "mean" uses one context averaged
+    over every commit of every repo in the suite.
+    """
     print(f"\n[suite {suite_name}] loading commits parquet {commits_parquet}",
           flush=True)
     rows_by_repo = load_commit_rows_for_gru(commits_parquet)
     all_repos = sorted(rows_by_repo.keys())
+    all_rows = dict(rows_by_repo)
+    traj_cache: Dict[str, torch.Tensor] = {}
+
+    @torch.no_grad()
+    def _ctx_traj(repo: str) -> torch.Tensor:
+        if repo not in traj_cache:
+            rows_r = all_rows[repo]
+            h_r = gru.init_hidden(torch.from_numpy(
+                rows_r[0].repo_state_embedding).to(device).unsqueeze(0))
+            out = []
+            for row_r in rows_r:
+                h_r = gru.step(torch.from_numpy(
+                    make_per_step_input(row_r, per_step_input)).to(device).unsqueeze(0), h_r)
+                out.append(gru.output_norm(h_r[-1]))
+            traj_cache[repo] = torch.cat(out)
+        return traj_cache[repo]
+
+    if geometry_out is not None:
+        from analysis.rebuttal.adapter_swap_static import adapter_gram_stats
+        picks = []
+        for r in all_repos:
+            tr = _ctx_traj(r)
+            picks.append((r, tr[0:1], tr[-1:]))
+        with torch.no_grad():
+            last = [head(c_last) for _, _, c_last in picks]
+            pairs_fl = [head(c) for _, c_first, c_last in picks for c in (c_first, c_last)]
+        geo = {"suite": suite_name, "n_repos": len(picks),
+               "across_repos_last_commit": adapter_gram_stats(last, device)}
+        gram = adapter_gram_stats(pairs_fl, device, return_gram=True)["gram"]
+        d = gram.diag().clamp_min(1e-30).sqrt()
+        cos = gram / d[:, None] / d[None, :]
+        idx = torch.arange(0, len(pairs_fl), 2, device=cos.device)
+        geo["within_repo_first_vs_last_cos_mean"] = cos[idx, idx + 1].mean().item()
+        ctx_last = torch.cat([c for _, _, c in picks])
+        ctx_n = torch.nn.functional.normalize(ctx_last, dim=-1)
+        cc = ctx_n @ ctx_n.T
+        off = ~torch.eye(len(picks), dtype=torch.bool, device=cc.device)
+        geo["ctx_across_repos_cos_mean"] = cc[off].mean().item()
+        ctx_c = torch.nn.functional.normalize(ctx_last - ctx_last.mean(0, keepdim=True), dim=-1)
+        geo["ctx_across_repos_centred_abs_cos_mean"] = (ctx_c @ ctx_c.T)[off].abs().mean().item()
+        geometry_out.parent.mkdir(parents=True, exist_ok=True)
+        geometry_out.write_text(json.dumps(geo, indent=2))
+        print(json.dumps({k: v for k, v in geo.items() if not isinstance(v, dict)}, indent=2),
+              flush=True)
+        return geo
+
+    swap_donor = {r: all_repos[(i + len(all_repos) // 2) % len(all_repos)]
+                  for i, r in enumerate(all_repos)}
+    mean_ctx = None
+    if ctx_mode == "mean":
+        mean_ctx = torch.cat([_ctx_traj(r) for r in all_repos]).mean(0, keepdim=True)
+        traj_cache.clear()
+    print(f"[suite {suite_name}] ctx_mode={ctx_mode}", flush=True)
     print(f"[suite {suite_name}] {len(all_repos)} repos, "
           f"{sum(len(v) for v in rows_by_repo.values())} commits total",
           flush=True)
@@ -426,12 +492,15 @@ def evaluate_suite(
         # h_0 from initial repo-state embedding @ commit 0.
         repo_emb_0 = torch.from_numpy(rows[0].repo_state_embedding).to(device).unsqueeze(0)
         h = gru.init_hidden(repo_emb_0)
+        ctx_first = None
 
-        for row in rows:
+        for k_row, row in enumerate(rows):
             step_emb = torch.from_numpy(
                 make_per_step_input(row, per_step_input)
             ).to(device).unsqueeze(0)
             h = gru.step(step_emb, h)
+            if ctx_first is None:
+                ctx_first = gru.output_norm(h[-1])
             score_this = True
             if (in_repo_splits_to_score is not None and
                     row.in_repo_split not in in_repo_splits_to_score):
@@ -449,7 +518,15 @@ def evaluate_suite(
             if qnas_per_commit_limit and len(pairs) > qnas_per_commit_limit:
                 pairs = pairs[:qnas_per_commit_limit]
 
-            ctx = gru.output_norm(h[-1])
+            if ctx_mode == "frozen":
+                ctx = ctx_first
+            elif ctx_mode == "swap":
+                donor = _ctx_traj(swap_donor[repo_id])
+                ctx = donor[min(k_row * len(donor) // len(rows), len(donor) - 1)].unsqueeze(0)
+            elif ctx_mode == "mean":
+                ctx = mean_ctx
+            else:
+                ctx = gru.output_norm(h[-1])
 
             commit_samples: List[Tuple[float, float, float]] = []
             qna_pos_offset = 0
@@ -599,6 +676,13 @@ def main() -> None:
                     help="What the GRU ingests per commit step. 'auto' "
                          "(default) reads the value stored in the checkpoint "
                          "(falls back to 'diff' for older checkpoints).")
+    ap.add_argument("--ctx-mode", default="own",
+                    choices=["own", "frozen", "swap", "mean"],
+                    help="Conditioning ablation (see evaluate_suite); 'own' is "
+                         "the normal evaluation.")
+    ap.add_argument("--geometry-out", default=None,
+                    help="Write adapter / context geometry for the suite's repos "
+                         "to this JSON and exit without scoring.")
     args = ap.parse_args()
 
     device = torch.device(args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu")
@@ -681,6 +765,8 @@ def main() -> None:
         method_label=args.method_label,
         per_step_input=per_step_input,
         task_to_idx={t: i for i, t in enumerate(args.tasks)},
+        ctx_mode=args.ctx_mode,
+        geometry_out=Path(args.geometry_out) if args.geometry_out else None,
     )
 
 

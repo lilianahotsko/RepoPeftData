@@ -846,3 +846,257 @@ now log `cumulative ex by task:` so per-task exposure is auditable mid-run.
 
 Scratch still needs a cleanup pass before anything else writes there.
 
+### Training outcome (cr_val proxy loss during training)
+
+Both runs finished clean. The in-training `cr_val` loss is over the **combined**
+assert+qa suite, so it is NOT comparable to single-task numbers; decoded task
+metrics (below) are the table source.
+
+- Static (`c2l_static_multitask_joint`, 44 min): best 1.3104 at end of epoch 1
+  (ep0 1.3270, ep1 1.3104, ep2 1.3279) -> `head.best.pt` is ep1. Mild overfit
+  after ep1.
+- Evo (`c2l_evo_multitask_joint`, ~28.2 h): best 1.4258 at end of epoch 0
+  (ep0 1.4258, ep1 1.4391, ep2 1.4352) -> `gru_head.best.pt` is ep0. Final
+  exposure assert_rhs=645,387 / qa=119,298.
+
+### Decoded task-metric eval (for the tables)
+
+Scored exactly like the other checkpoints via the sharded runners
+(EM / EditSim / CodeBLEU, 4 suites x 4 shards, cap 8/commit). Each checkpoint is
+scored on BOTH tasks separately by pointing the QnA dir at the right source;
+`TASKS="assert_rhs qa"` makes each QnA's `task` column select the right task
+embedding. EM/EditSim/CodeBLEU are the right metrics for `assert_rhs`; for `qa`
+they are only a loose proxy (qa is free-text; see the LLM-judge protocol above).
+
+| Job | Checkpoint | Task | QnA source | SNAPSHOTS/COMMITS |
+|---|---|---|---|---|
+| 23403202 | evo `gru_head.best.pt` | assert_rhs | `code2lora_snapshots_hf` | `commit_parquet_hf_v2` |
+| 23403203 / 23414558 (preds) | evo `gru_head.best.pt` | qa | `qna_qa_hf_v2` | `commit_parquet_hf_v2` |
+| 23413964 | static `head.best.pt` | assert_rhs | `code2lora_snapshots_hf` | `code2lora_snapshots_hf` |
+| 23403205 / 23414559 (preds) | static `head.best.pt` | qa | `qna_qa_hf_v2` | `code2lora_snapshots_hf` |
+
+(23403204, the first static-assert array, failed on the ckpt-load bug above and
+was resubmitted as 23413964 after the `_load_v2_static_ckpt` fix. The qa
+`*_qa_preds` arrays re-decode cr_test/ir_test with `--predictions-out` so the
+free-text metrics below can be computed.)
+
+Outputs under `$CKPT_DIR/CODE2LORA_{GRU,STATIC}_EVAL_V2/c2l_{evo,static}_multitask_joint_{assert,qa}/`
+(here `$CKPT_DIR` resolves to the project allocation). Merge each with
+`python evaluation/merge_eval_shards.py --auto-detect --input-dir <dir>`.
+
+Code change required for the qa static eval: `run_code2lora_static_v2_eval.py`
+had no task routing (`head(ctx)` only) and read QnAs only from `--snapshots-dir`.
+Added `--tasks` + per-task `head(ctx, task_id)` grouping and a `--qnas-dir`
+override (so qa QnAs can be scored against the snapshot embeddings), mirroring
+the GRU runner. The GRU runner (`run_code2lora_gru_v2_eval.py`) already had both.
+Also fixed `_load_v2_static_ckpt` in the static runner to read `num_tasks` /
+`task_dim` from the checkpoint `config` and rebuild the multi-task head (it was
+building a single-task head → `trunk.0` 2048 vs 2112 state_dict mismatch and an
+unexpected `task_embedding.weight`). Legacy single-task ckpts default
+`num_tasks=0` so they rebuild byte-identically.
+
+### Results — assert_rhs (EM / EditSim / CodeBLEU; final merged jobs 23403202/03, 23413964)
+
+The decoded `assert_rhs` metrics on the two test suites, against the two prior
+two-stage recipes (plain qa finetune = catastrophic forgetting; rehearsal mix =
+recovered):
+
+| Checkpoint | approach | CR-test EM | CR ES | CR CB | IR-test EM | IR ES | IR CB |
+|---|---|---|---|---|---|---|---|
+| evo joint (new) | 1-stage union | 0.6086 | 0.8115 | 0.7674 | 0.6532 | 0.8304 | 0.7957 |
+| evo two-stage plain | qa finetune | 0.3118 | 0.4778 | 0.5110 | 0.3057 | 0.4691 | 0.5044 |
+| evo two-stage rehearsal | qa+10% rehearsal | 0.6049 | 0.8081 | 0.7652 | 0.6613 | 0.8334 | 0.8006 |
+| static joint (new) | 1-stage union | 0.5545 | 0.7636 | 0.7169 | 0.6016 | 0.7903 | 0.7500 |
+
+Takeaway: the single-stage joint checkpoint recovers the assertion skill the
+plain two-stage finetune destroys (EM 0.31 → 0.61/0.65), matching the rehearsal
+recipe without a second stage. Static is a few points below evo (weaker repo
+representation) but shows the same no-forgetting behavior.
+
+### Results — qa (free-text; ROUGE-L / token-F1 / qa_quality, NOT EM)
+
+EM/EditSim/CodeBLEU are meaningless for free-text qa (EM≈0, ES≈0.14). Scored via
+dumped predictions (`--predictions-out`, jobs 23414558 evo / 23414559 static,
+suffix `*_qa_preds`) with `evaluation.qna_demo_selection.qa_metrics`
+(`qa_quality = mean(ROUGE-L F, token-F1)`). Old = two-stage `c2l_evo_multitask`
+preds (`c2l_evo_mt_qa_pred`), same scorer:
+
+| Checkpoint | CR-test ROUGE-L | CR token-F1 | CR qa_quality | IR-test ROUGE-L | IR token-F1 | IR qa_quality |
+|---|---|---|---|---|---|---|
+| evo joint (new) | 0.2216 | 0.2169 | 0.2192 | 0.2213 | 0.2175 | 0.2194 |
+| static joint (new) | 0.2240 | 0.2201 | 0.2220 | 0.2259 | 0.2234 | 0.2246 |
+| evo two-stage (old) | 0.2231 | 0.2218 | 0.2224 | 0.2200 | 0.2189 | 0.2195 |
+
+The joint checkpoints match the old two-stage qa quality (qa_quality ~0.22) while
+also keeping assertions — i.e. one stage buys both. LLM-judge (gpt-5.4) on the
+old checkpoint was 0.16 mean correctness (0.48 top quartile); not yet re-run on
+the joint checkpoints (needs API key — `evaluation/llm_judge_qa.py`).
+
+
+---
+
+## 2026-11-26: v1 conditioning controls (P0 of the Code2LoRA v2 plan)
+
+Both v1 models ignore their repository conditioning.
+
+**Code2LoRA-Static** (static track, `HYPERNET/no_oracle/hypernet_best.pt`, job 23676787,
+`/project/6095632/lhotsko/ADAPTER_SWAP_STATIC/`): CR EM own 63.81 / another repo's adapter
+63.94 / mean-embedding adapter 63.92 / mean adapter 63.92; IR own 66.24 / swap 66.24 /
+mean adapter 66.28. 98.0% of CR predictions are identical under swap. Pairwise cosine of the
+generated weight updates >= 0.9994; 99.99% of their squared norm is the shared mean update.
+
+**Code2LoRA-Evo** (reported `CODE2LORA_GRU/h100_v2_gru_3ep/gru_head.best.pt`, jobs
+28812738-42, `/project/6095632/lhotsko/ADAPTER_SWAP_EVO/`, summary script
+`analysis/rebuttal/adapter_swap_evo_summary.py`): OOD EM own 74.10 / swap 74.18
+(+0.08 pp, repo-bootstrap 95% CI [-0.04, +0.20]); 96.7% of CR predictions identical under
+swap (partial shards). Geometry over the 51 CR-test repos: generated weight updates at the
+last commit have uncentred cosine 0.9998 (min 0.9979); 99.98% of their squared norm is the
+shared mean update; within a repo, first- vs last-commit adapter cosine 0.9993. The GRU
+contexts differ (cosine 0.90, centred |cos| 0.20) but the head maps them to the same adapter.
+CR / IR swap, mean and frozen shards are still running; rerun the summary script for the
+final table.
+
+**Data-amount control** (`STATIC_EVODATA/static_evodata_4k`, job 28816389, pending):
+Code2LoRA-Static trained on the 215,129 Evo training tasks at 4,096 tokens, each commit
+conditioned on its own repo_state_embedding.
+
+Decision: v1 adapters are effectively one shared LoRA. Start the v2 plan (token-level repo
+encoder, context distillation, cross-file tasks); report the v1 collapse as a finding.
+
+---
+
+## 2026-11-27: G1 first pass fails the oracle-gap criterion; fallback started
+
+T1 base vs oracle (oracle = API digests of up to 2 defining files), EM:
+cr_val 0.084 / 0.137 (+5.3 pp, CI [2.3, 7.7]); ir_val40 clean 0.070 / 0.131 (+6.1 pp);
+ir_val150 0.077 / 0.136. Identifier match gains are larger (ir_val40 0.172 / 0.269).
+Criterion is >= 10 pp, so G1 fails as specified.
+
+Diagnosis (ir_val150): the target identifier appears in the oracle for 90% of items and
+its definition for 70%, yet oracle id-match is only 0.31 on those. Signatures tell the model
+what exists, not which API the line calls or how. 55% of items follow a `.`; these are the
+hardest (base id 0.07, oracle 0.14).
+
+Fallback (pre-registered "harder targets / shorter prefixes"), applied as:
+1. CrossCodeEval-style oracle `oracle_context_v2` (`create_dataset/add_usage_oracle.py`):
+   definition source (<= 15 lines, enclosing class header) plus up to 3 usage snippets
+   from other files, one per file, never containing the target line. 96% of items contain
+   a definition, 88% a usage; mean 1.1K characters.
+2. Shorter prefix (1,024 tokens) for base and oracle.
+Jobs: oracle build 28823867, evals 28823824 (`g1.sh STAGE=fallback`).
+BM25 rg1 retrieval context `rag_context` (`create_dataset/add_rag_context.py`, no ground
+truth) added for the RAG baseline (job 28823892).
+
+## 2026-11-27: G2 pilot runs diverged; hypernetwork heads re-parameterised
+
+All 8 G2 runs (jobs 28822935-51) diverged at step 75-100 (CE 1.35 -> 20+, then ~9),
+for every representation and with or without KL, so the cause is shared. The base LoRA alone
+is stable (G1 shared LoRA CE 1.55 at step 300). Cause: Adam moves each head weight by ~lr
+per step, while the heads were initialised at std ~1e-4, so the generated A/B grew ~100x
+within 100 steps. Fix (`encoder.py`): unit-norm rows for generated A (scale-invariant) and
+a fixed 1/d output multiplier on generated B (per-step change ~lr, as for a directly
+trained LoRA B). Trainers now exit with code 3 if CE > 6 for 3 consecutive log intervals,
+so `afterok` chains stop on divergence. Runs cancelled; stability smoke 28824060.
+
+## 2026-11-27: G1 fallback results and interim decision
+
+Fallback evals (EM; ir_val40 clean / ir_val150 clean):
+- base 0.070 / 0.077; oracle (digest) 0.131 / 0.136; oracle_v2 (definition + usages)
+  0.119 / 0.129. The richer oracle is *not* better; signatures already carry the
+  information the 1.5B model can use from a prompt.
+- 1,024-token prefix: base 0.058, oracle_v2 0.122 (gap 6.4 pp).
+- Scale: Qwen2.5-Coder-3B base 0.077 / oracle 0.154 (gap 7.7 pp, vs 6.1 pp at 1.5B).
+- CrossCodeEval Python (T4, official contexts): base 0.020, BM25 rg1 0.037, official
+  oracle 0.053. Even CrossCodeEval's oracle gives only +3.3 pp at 1.5B, so the absolute
+  10 pp threshold was mis-calibrated for this backbone rather than T1 being unusually weak.
+=> Oracle-gap part of G1 fails after the fallback.
+
+Per-repo LoRA (second half of G1), partial: 11 of 40 repos, 507 ir_val items
+(374 clean, i.e. the target line never occurs in that repo's training items):
+| | base | oracle | pLoRA ce+KL+digest | pLoRA ce |
+|---|---|---|---|---|
+| EM clean | 0.064 | 0.136 | 0.222 | 0.286 |
+| id-match clean | 0.152 | 0.278 | 0.433 | 0.596 |
+A rank-16 per-repo adapter trained on the repo's own files gains +22 pp EM on held-out
+files, 3x the oracle-context gain. Distilling to the oracle teacher holds it back (the
+teacher is weaker than what CE learns from the repo's usages).
+
+Decision (deviation from the pre-registered rule, recorded here): the purpose of G1 is to
+show headroom that repository-specific weights can capture. The adapter-capacity part
+passes by a wide margin, so the headroom measure becomes the per-repo-LoRA ceiling, not the
+oracle prompt. Proceed to G2 without a second target change. Consequences:
+(1) G2 also reports the fraction of the base -> pLoRA gap closed;
+(2) CE-only objectives are expected to beat CE+KL, and are kept in the grid;
+(3) the shared-LoRA control (jobs 28822181/2) must show the gain is repo-specific
+    (pLoRA > sLoRA on ir_val); otherwise this decision is revisited.
+
+## 2026-11-27: G2 pilot collapses again at step 500; standardisation added (fallback F2)
+
+`tokens_ce_kl_n1` at step 500: val CE own 1.579 / swap 1.580 (ir), 1.345 / 1.344 (cr).
+`analysis/v2/adapter_geometry.py` on 20 cr_val repos: generated dW cross-repo cosine
+0.99987; 99.98% of squared norm in the cross-repo mean; repo spread 1% of the mean. The
+encoder slots are already 97% shared (cosine 0.973), and the hypernet puts a shared adapter
+on top even though a learned base LoRA exists for that. Same failure as v1.
+
+Fix, implementing the plan's "standardization" (October `--ctx-standardize`) for v2
+(`--standardize`):
+1. Encoder inputs z-scored per feature with stats from 24 training repos (LLM hidden
+   states have outlier dimensions shared by every token, which dominate LayerNorm).
+2. Hypernet query outputs z-scored across repos with running stats (BatchNorm-style,
+   momentum 0.98); A/B heads without bias. A repo-independent generated adapter is
+   impossible by construction; the shared part must live in the base LoRA. For the
+   constant-input control the generated part is exactly zero (= base LoRA only).
+Unstarted non-standardised runs cancelled; the 3 running ones and the 2 hinge-only runs are
+kept as the "w/o standardisation" ablation. New grid after smoke 28828516: tokens / files /
+pooled / constant with CE, tokens CE+KL, tokens CE + hinge (margin 0.3).
+
+## 2026-11-27 (morning): G1 controls, P3 context baselines, /home quota incident
+
+/home went over quota (pip cache from T3 wheel builds + HF chunk cache from the 7B download);
+SLURM logs live on /home, so 6 jobs died without a traceback (G1 slora x2, plora_kl,
+3 non-standardised G2 pilots). pip cache removed; downloads now use HF_HOME on /project;
+the watcher clears ~/.cache/pip and tests /home writes every 5 min. G1 jobs resubmitted.
+
+G1 shared-LoRA control (ir_val40 clean EM; cr_val EM):
+| | ir_val40 clean | cr_val |
+|---|---|---|
+| base | 0.070 | 0.084 |
+| oracle prompt | 0.131 | 0.137 |
+| sLoRA ce+KL (all 408 train repos) | 0.217 | 0.209 |
+| pLoRA ce (per repo) | 0.272 | - |
+Most of the per-repo gain is generic task adaptation (sLoRA beats the oracle prompt even on
+unseen repos). The repository-specific part is pLoRA - sLoRA = +5.5 pp [2.7, 8.2]
+(40 repos, paired repo bootstrap): revised G1 passes, original G1 fails (oracle gap < 10 pp).
+sLoRA ce (job 28829934) is still queued; if it closes this gap, revisit.
+Implication: Code2LoRA's achievable headroom over a shared LoRA is ~5 pp EM in-repo.
+
+P3 context baselines, Qwen2.5-Coder-1.5B, T1 test EM (all items):
+| | ir_test | cr_test | ood_test |
+|---|---|---|---|
+| base | 0.085 | 0.070 | 0.070 |
+| oracle | 0.146 | 0.140 | 0.200 |
+| BM25 RAG (rg1) | 0.143 | 0.108 | 0.108 |
+| long context (all digests, 28K) | 0.093 | 0.081 | 0.093 |
+Long context costs ~30x the base inference time and helps little.
+
+T3: 104 of 149 probed repos have passing tests with coverage (go/no-go threshold 40);
+task build job 28853072. G2 standardised smoke (150 steps): stable, swap-own still ~0.
+Queue: GPU fair share is exhausted on both def- and rrg-yuntian; held the low-priority
+ablations 28827908, 28827910, 28828525, 28828521 so the decisive G2 runs start first.
+
+## 2026-11-27: FFT on the Code2LoRA-Evo training set (fair-comparison baseline)
+
+Requested: FFT with the Table 2 static recipe, trained on the same data as Code2LoRA-Evo.
+Data: `commit_parquet_hf_smartcap/qna/train.parquet` filtered to `in_repo_split == train`,
+which is exactly Code2LoRA-Evo's per-epoch set: 215,129 QnAs over 45,516 commits, already
+<= 8 per commit (the per-commit cap of 8, redrawn every epoch, is implemented but never binds).
+Recipe: lr 2e-5, 3 epochs, effective batch 32 (1 x 32), warmup 0.05, cosine, weight decay 0,
+bf16, gradient checkpointing, EOS on target; max_seq_len 4096 (Code2LoRA-Evo's length; the
+static run used 2048 on much shorter inputs). 20,169 optimizer steps; ~7.5 h per epoch.
+Runs as three chained one-epoch jobs (12 h partition starts within a day; 40 h single job
+estimated to start Dec 8) using new `--resume/--epochs-per-job` in `train_fft_v2.py`
+(model from checkpoint-ep{N}, optimizer/scheduler/step from resume_state.pt, per-epoch shuffle
+seed). Jobs 28870763 -> 28870764 -> 28870766 (rrg-yuntian), smoke test of resume 28870775.
+Output: /project/6095632/lhotsko/FFT_EVO/ep3_lr2e-5_4096.
+Caution: the older FFT_V2 run (job 14169531) trained on all 1,187,359 rows, i.e. including
+the in-repo val/test commits; it must not be used for in-repo evaluation.

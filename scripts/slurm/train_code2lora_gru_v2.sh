@@ -45,7 +45,7 @@ LR="${LR:-5e-5}"
 GRU_HIDDEN="${GRU_HIDDEN:-2048}"
 HEAD_HIDDEN="${HEAD_HIDDEN:-1024}"
 SUFFIX="${SUFFIX:-h100_v2_gru_3ep_h${HEAD_HIDDEN}_g${GRU_HIDDEN}}"
-OUT_DIR="$CKPT_DIR/CODE2LORA_GRU/${SUFFIX}"
+OUT_DIR="${OUT_DIR:-$CKPT_DIR/CODE2LORA_GRU/${SUFFIX}}"
 mkdir -p "$OUT_DIR"
 BPTT_WINDOW="${BPTT_WINDOW:-16}"
 MAX_QNA_PER_COMMIT="${MAX_QNA_PER_COMMIT:-8}"
@@ -63,6 +63,9 @@ EXTRA_ARGS=()
 if [ "$LIMIT_TRAIN_REPOS" != "0" ]; then
     EXTRA_ARGS+=(--limit-train-repos "$LIMIT_TRAIN_REPOS")
 fi
+# e.g. HEAD_ARGS="--per-layer-head --base-rank 16"
+read -r -a HEAD_EXTRA <<< "${HEAD_ARGS:-}"
+EXTRA_ARGS+=("${HEAD_EXTRA[@]}")
 
 echo "===== Train: Code2LoRA-GRU v2 ====="
 echo "Model             : $MODEL_NAME"

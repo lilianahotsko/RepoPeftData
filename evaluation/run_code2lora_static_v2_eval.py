@@ -133,18 +133,24 @@ def _load_v2_static_ckpt(
     alpha = float(state.get("args", {}).get("alpha", 32.0))
     head_hidden = int(head_cfg.get("hidden_dim", 1024))
     input_dim = int(head_cfg.get("input_dim", 2048))
+    # Multi-task checkpoints carry num_tasks/task_dim; legacy single-task
+    # checkpoints default to 0 so they rebuild byte-identically.
+    num_tasks = int(head_cfg.get("num_tasks", 0))
+    task_dim = int(head_cfg.get("task_dim", 64))
     head = Code2LoRAHead(
         input_dim=input_dim,
         type_dims=type_dims,
         hidden_dim=head_hidden,
         rank=rank,
+        num_tasks=num_tasks,
+        task_dim=task_dim,
     ).to(device)
     head.load_state_dict(head_state)
     head.eval()
 
     replace_with_lora(base_model, specs, rank=rank, alpha=alpha)
     print(f"[load] base+LoRA ready, head rank={rank} alpha={alpha} "
-          f"hidden={head_hidden} input_dim={input_dim}; "
+          f"hidden={head_hidden} input_dim={input_dim} num_tasks={num_tasks}; "
           f"types={sorted(type_dims)}", flush=True)
     return base_model, head, specs, tokenizer
 
@@ -300,6 +306,7 @@ def evaluate_suite(
     predictions_out: Optional[Path] = None,
     restrict_keys: Optional[set] = None,
     method_label: str = "code2lora",
+    task_to_idx: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Any]:
     """Walk every (repo, snapshot) row in the suite and score its QnAs."""
     print(f"\n[suite {suite_name}] loading snapshots parquet "
@@ -332,6 +339,7 @@ def evaluate_suite(
             "prefix": qr.prefix, "target": qr.target,
             "test_file": getattr(qr, "test_file", ""),
             "lineno": int(getattr(qr, "lineno", 0) or 0),
+            "task": getattr(qr, "task", "assert_rhs"),
         })
     if restrict_keys:
         before = len(qnas_by_key)
@@ -398,13 +406,23 @@ def evaluate_suite(
                 pairs = pairs[:qnas_per_commit_limit]
 
             ctx = torch.from_numpy(row.repo_state_embedding).to(device).unsqueeze(0)
-            head_out = head(ctx)
-            inject_lora_weights(base_model, specs, head_out, batch_index=0)
+
+            # Group a snapshot's QnAs by task so a multi-task checkpoint
+            # conditions each example on the right task embedding. Single-task
+            # checkpoints (task_to_idx=None) collapse to one group with
+            # task_id=None -- byte-identical to the original eval.
+            grouped: Dict[str, List[Dict[str, str]]] = defaultdict(list)
+            for p in pairs:
+                grouped[p.get("task", "assert_rhs")].append(p)
 
             commit_samples: List[Tuple[float, float, float]] = []
             qna_pos_offset = 0
-            for i in range(0, len(pairs), batch_size):
-                batch_pairs = pairs[i:i + batch_size]
+            for task_name, task_pairs in grouped.items():
+              tid = task_to_idx.get(task_name) if task_to_idx else None
+              head_out = head(ctx, task_id=tid)
+              inject_lora_weights(base_model, specs, head_out, batch_index=0)
+              for i in range(0, len(task_pairs), batch_size):
+                batch_pairs = task_pairs[i:i + batch_size]
                 inputs = [
                     _prepare_prefix_ids(tokenizer, p["prefix"],
                                         max_input_tokens, bos_id)
@@ -502,6 +520,15 @@ def main() -> None:
                     default="/scratch/lhotsko/REPO_DATASET/code2lora_snapshots_hf",
                     help="Dir containing commits/{ir_val,ir_test,cr_val,cr_test}.parquet "
                          "and qna/{ir_val,ir_test,cr_val,cr_test}.parquet.")
+    ap.add_argument("--qnas-dir", default=None,
+                    help="Optional separate dir for qna/{suite}.parquet. Defaults "
+                         "to --snapshots-dir. Use this to score a different task's "
+                         "QnAs (e.g. the qa set) against the snapshot embeddings "
+                         "from --snapshots-dir.")
+    ap.add_argument("--tasks", nargs="+", default=["assert_rhs"],
+                    help="Task-index order used at TRAINING time; selects each "
+                         "QnA's task embedding for multi-task checkpoints "
+                         "(single task -> no-op).")
     ap.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
     ap.add_argument("--target-modules", nargs="+", default=DEFAULT_TARGET_MODULES)
     ap.add_argument("--suite", required=True,
@@ -549,11 +576,17 @@ def main() -> None:
         in_repo_splits = ["val"] if args.suite == "ir_val" else ["test"]
 
     snapshots_parquet = Path(args.snapshots_dir) / "commits" / f"{args.suite}.parquet"
-    qna_parquet = Path(args.snapshots_dir) / "qna" / f"{args.suite}.parquet"
+    qnas_dir = Path(args.qnas_dir) if args.qnas_dir else Path(args.snapshots_dir)
+    qna_parquet = qnas_dir / "qna" / f"{args.suite}.parquet"
     if not snapshots_parquet.exists():
         raise SystemExit(f"missing snapshots parquet: {snapshots_parquet}")
     if not qna_parquet.exists():
         raise SystemExit(f"missing qna parquet: {qna_parquet}")
+
+    # Multi-task routing: >1 task enables per-task embedding selection. A single
+    # task leaves task_to_idx=None, so head(ctx) is called exactly as before.
+    task_to_idx = ({t: i for i, t in enumerate(args.tasks)}
+                   if len(args.tasks) > 1 else None)
 
     restrict_keys = None
     if args.restrict_keys:
@@ -586,6 +619,7 @@ def main() -> None:
                          if args.predictions_out else None),
         restrict_keys=restrict_keys,
         method_label=args.method_label,
+        task_to_idx=task_to_idx,
     )
 
 

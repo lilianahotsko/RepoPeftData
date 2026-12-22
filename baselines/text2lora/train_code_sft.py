@@ -67,6 +67,7 @@ from hyper_llm_modulator.utils import (
 from evaluation.data_utils import get_default_splits_dir, load_split
 
 TARGET_MARKER = "### Target:"
+EOS_LEFT_TRUNC = os.environ.get("T2L_EOS_LEFT_TRUNC", "0") == "1"
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +139,8 @@ def _find_marker(input_ids: list[int], marker_variants: list[list[int]]) -> int:
 
 
 def tokenize_qa(prefix: str, target: str, tokenizer, max_length: int) -> dict | None:
+    if EOS_LEFT_TRUNC:
+        return _tokenize_qa_eos_left_trunc(prefix, target, tokenizer, max_length)
     full_text = f"{prefix}\n{TARGET_MARKER}\n{target}"
     enc = tokenizer(
         full_text,
@@ -161,6 +164,29 @@ def tokenize_qa(prefix: str, target: str, tokenizer, max_length: int) -> dict | 
     return {
         "input_ids": ids,
         "attention_mask": enc["attention_mask"],
+        "labels": labels,
+    }
+
+
+def _tokenize_qa_eos_left_trunc(prefix: str, target: str, tokenizer,
+                                max_length: int) -> dict | None:
+    """Same prompt as ``tokenize_qa`` but appends EOS to the target and
+    left-truncates the prefix, so the marker and target always survive and
+    the model learns to stop (matches the evaluators' left truncation)."""
+    head = f"{prefix}\n{TARGET_MARKER}\n"
+    ids = tokenizer.encode(head + target, add_special_tokens=False)
+    ids.append(tokenizer.eos_token_id)
+    head_len = len(tokenizer.encode(head, add_special_tokens=False))
+    if len(ids) > max_length:
+        drop = len(ids) - max_length
+        ids = ids[drop:]
+        head_len = max(head_len - drop, 0)
+    if len(ids) < 10:
+        return None
+    labels = [-100] * head_len + ids[head_len:]
+    return {
+        "input_ids": ids,
+        "attention_mask": [1] * len(ids),
         "labels": labels,
     }
 
@@ -496,7 +522,8 @@ def main(args):
 
     # Model (cd into text2lora/ so chat template paths resolve)
     orig_cwd = os.getcwd()
-    t2l_dir = os.path.join(os.path.dirname(__file__), "..", "..", "text2lora")
+    t2l_dir = os.environ.get(
+        "T2L_DIR", os.path.join(os.path.dirname(__file__), "..", "..", "text2lora"))
     os.chdir(t2l_dir)
 
     from peft import LoraConfig as _LoraConfig
@@ -622,7 +649,8 @@ if __name__ == "__main__":
     else:
         uid = "".join([random.choice(string.ascii_letters + string.digits) for _ in range(8)])
         args.run_name = "code_sft_" + time.strftime("%Y%m%d-%H%M%S") + f"_{uid}"
-    args.save_dir = f"text2lora/train_outputs/sft/hyper_lora/{args.run_name}"
+    save_root = os.environ.get("T2L_SAVE_ROOT", "text2lora/train_outputs/sft/hyper_lora")
+    args.save_dir = f"{save_root}/{args.run_name}"
 
     global logger
     logger = create_logger(args.save_dir, debug=args.debug)

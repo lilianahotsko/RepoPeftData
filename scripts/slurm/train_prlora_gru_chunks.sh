@@ -36,6 +36,10 @@ GRU_SPLITS_DIR="${GRU_SPLITS_DIR:-$SCRATCH/REPO_DATASET_GRU}"
 MODEL_NAME="${MODEL_NAME:-Qwen/Qwen2.5-Coder-1.5B}"
 OUTPUT_BASE="${OUTPUT_BASE:-$CKPT_DIR/PER_REPO_LORA_GRU}"
 EPOCHS="${EPOCHS:-3}"
+EOS_ARGS=()
+if [ "${APPEND_EOS:-0}" = "1" ]; then
+    EOS_ARGS=(--append-eos)
+fi
 
 echo "===== Per-repo LoRA GRU chunk ${CHUNK_ID}/${NUM_CHUNKS}: offset ${REPO_OFFSET}, limit ${LIMIT_REPOS} ====="
 echo "Model      : $MODEL_NAME"
@@ -54,6 +58,7 @@ python baselines/lora_per_repo/run_all_repos.py \
     --eval-split ir_test \
     --epochs "$EPOCHS" \
     --no-eval \
-    --no-wandb
+    --no-wandb \
+    "${EOS_ARGS[@]}"
 
 echo "Done: $(date)"

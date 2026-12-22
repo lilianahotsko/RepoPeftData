@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import sys
+from collections import defaultdict, deque
 from pathlib import Path
 
 import numpy as np
@@ -50,14 +51,37 @@ def repo_source_chars(repos_root: Path, repo_id: str) -> int:
     return total
 
 
-def analyze(baselines_dir: Path, repos_root: Path, split: str):
+def align_to(ref_rows, rows):
+    """Reorder ``rows`` to the instance order of ``ref_rows`` by (repo, expected)."""
+    idx = defaultdict(deque)
+    for j, r in enumerate(rows):
+        idx[(r["repo"], r["expected"])].append(j)
+    out = []
+    for r in ref_rows:
+        q = idx[(r["repo"], r["expected"])]
+        if not q:
+            return None
+        out.append(rows[q.popleft()])
+    return out
+
+
+def analyze(baselines_dir: Path, repos_root: Path, split: str, drc_override=None):
     labels = ["Pretrained", "DRC", "FFT", "sLoRA", "Code2LoRA-Static"]
     data = {}
     for lbl in labels:
-        rows = load_method(baselines_dir, METHODS[lbl], split)
+        if lbl == "DRC" and drc_override is not None:
+            d, stem, suffix = drc_override
+            rows = load_method(Path(d), stem, f"{split}{suffix}")
+        else:
+            rows = load_method(baselines_dir, METHODS[lbl], split)
         if rows is not None:
             data[lbl] = rows
     ref = data["Pretrained"]
+    if drc_override is not None and "DRC" in data:
+        aligned = align_to(ref, data["DRC"])
+        if aligned is None:
+            raise ValueError(f"{split}: calibrated DRC does not cover every Pretrained instance")
+        data["DRC"] = aligned
     n = len(ref)
     # alignment guard
     for lbl, rows in list(data.items()):
@@ -218,11 +242,17 @@ def main():
     ap.add_argument("--gru-eval-dir", default=DEFAULT_GRU_DIR,
                     help="dir with per-commit GRU eval JSONs (set '' to skip Evo)")
     ap.add_argument("--gru-file-prefix", default="gru_v2")
+    ap.add_argument("--drc-dir", default="",
+                    help="load DRC from {drc-dir}/{drc-stem}_{split}{drc-split-suffix}.json "
+                         "instead of the baselines dir (e.g. the calibrated DRC run)")
+    ap.add_argument("--drc-stem", default="drc")
+    ap.add_argument("--drc-split-suffix", default="_fim_ban")
     args = ap.parse_args()
+    drc_override = (args.drc_dir, args.drc_stem, args.drc_split_suffix) if args.drc_dir else None
     out, evo = {}, {}
     for sp in args.splits:
         print(f"[repo_size] {sp} ...", file=sys.stderr)
-        out[sp] = analyze(Path(args.baselines_dir), Path(args.repos_root), sp)
+        out[sp] = analyze(Path(args.baselines_dir), Path(args.repos_root), sp, drc_override)
         if args.gru_eval_dir:
             print(f"[repo_size] {sp} (Evo/GRU) ...", file=sys.stderr)
             evo[sp] = analyze_evo(Path(args.gru_eval_dir), Path(args.repos_root), sp,

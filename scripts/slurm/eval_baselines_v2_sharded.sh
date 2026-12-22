@@ -75,6 +75,11 @@ export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME/hub}"
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 
+# $SCRATCH is over quota, so eval outputs go to the project allocation. This
+# mirrors the OUT_ROOT knob in the other eval scripts; override to relocate.
+OUT_ROOT="${OUT_ROOT:-/project/def-yuntian/lhotsko}"
+CKPT_DIR="$OUT_ROOT/TRAINING_CHECKPOINTS"
+
 METHOD="${METHOD:-pretrained}"
 CKPT="${CKPT:-}"
 BASE_MODEL="${BASE_MODEL:-Qwen/Qwen2.5-Coder-1.5B}"
@@ -83,7 +88,7 @@ SUITES_STR="${SUITES:-ir_val ir_test cr_val cr_test}"
 read -r -a SUITES <<< "$SUITES_STR"
 NUM_SHARDS="${NUM_SHARDS:-4}"
 SUFFIX="${SUFFIX:-h100_v2_sharded}"
-OUT_DIR="$CKPT_DIR/BASELINES_V2/${METHOD}_${SUFFIX}"
+OUT_DIR="${OUT_DIR:-$CKPT_DIR/BASELINES_V2/${METHOD}_${SUFFIX}}"
 mkdir -p "$OUT_DIR"
 
 MAX_INPUT_TOKENS="${MAX_INPUT_TOKENS:-4096}"
@@ -97,6 +102,9 @@ BOOTSTRAP="${BOOTSTRAP:-5000}"
 # commit-derived suites so the static-vs-streaming "DRC helps / DRC hurts"
 # inversion can be attributed to prefix length rather than DRC content.
 PREFIX_MAX_TOKENS="${PREFIX_MAX_TOKENS:-0}"
+# Optional: dump per-QnA predictions (question/target/prediction + metrics) as
+# JSONL. Needed for free-text qa metrics (ROUGE-L / semantic similarity).
+PREDICTIONS_OUT="${PREDICTIONS_OUT:-}"
 
 IDX="${SLURM_ARRAY_TASK_ID:-0}"
 N_SUITES=${#SUITES[@]}
@@ -113,6 +121,9 @@ EXTRA_ARGS=()
 if [ -n "$CKPT" ]; then
     EXTRA_ARGS+=(--ckpt "$CKPT")
 fi
+if [ -n "$PREDICTIONS_OUT" ]; then
+    EXTRA_ARGS+=(--predictions-out "${PREDICTIONS_OUT%.jsonl}_${SUITE}_shard${SHARD_I}of${NUM_SHARDS}.jsonl")
+fi
 if [ "$QNAS_PER_COMMIT_LIMIT" != "0" ]; then
     EXTRA_ARGS+=(--qnas-per-commit-limit "$QNAS_PER_COMMIT_LIMIT")
 fi
@@ -126,6 +137,14 @@ fi
 PROMPT_FORMAT="${PROMPT_FORMAT:-plain}"
 if [ "$PROMPT_FORMAT" = "repo_fim" ]; then
     EXTRA_ARGS+=(--prompt-format repo_fim)
+fi
+
+# TARGET_MARKER is appended after every prompt (backslash escapes decoded by
+# the driver); set TARGET_MARKER='\n### Target:\n' for Text2LoRA Code-SFT,
+# which is trained on prefix + "\n### Target:\n" + target.
+TARGET_MARKER="${TARGET_MARKER:-}"
+if [ -n "$TARGET_MARKER" ]; then
+    EXTRA_ARGS+=(--target-marker "$TARGET_MARKER")
 fi
 
 # Context-injection methods (rag / drc).
@@ -170,7 +189,11 @@ fi
 if [ "$METHOD" = "text2lora" ]; then
     TEXT2LORA_HYPERMOD_DIR="${TEXT2LORA_HYPERMOD_DIR:-}"
     TEXT2LORA_CODE_EMB_PATH="${TEXT2LORA_CODE_EMB_PATH:-$SCRATCH/TEXT2LORA_DATA/code_embeddings_v2.pt}"
-    TEXT2LORA_DIR="${TEXT2LORA_DIR:-$(pwd)/text2lora}"
+    if [ -d "$(pwd)/text2lora/src" ]; then
+        TEXT2LORA_DIR="${TEXT2LORA_DIR:-$(pwd)/text2lora}"
+    else
+        TEXT2LORA_DIR="${TEXT2LORA_DIR:-$(pwd)/baselines/text2lora_moved}"
+    fi
     if [ -z "$TEXT2LORA_HYPERMOD_DIR" ]; then
         echo "[error] TEXT2LORA_HYPERMOD_DIR is required for METHOD=text2lora" >&2
         echo "        Train with scripts/slurm/train_text2lora_code_sft_v2.sh" >&2
@@ -189,7 +212,7 @@ if [ "$METHOD" = "text2lora" ]; then
         echo "        Build with scripts/slurm/extract_code_embeddings_v2.sh" >&2
         exit 1
     fi
-    export PYTHONPATH="$(pwd)/text2lora/src:${PYTHONPATH:-}"
+    export PYTHONPATH="$TEXT2LORA_DIR/src:${PYTHONPATH:-}"
     EXTRA_ARGS+=(
         --text2lora-hypermod-dir "$TEXT2LORA_HYPERMOD_DIR"
         --text2lora-code-emb-path "$TEXT2LORA_CODE_EMB_PATH"
@@ -230,6 +253,7 @@ echo "Suite         : $SUITE (suite_i=$SUITE_I)"
 echo "Shard         : $SHARD_I of $NUM_SHARDS"
 echo "QnA dir       : $QNA_DIR"
 echo "Output dir    : $OUT_DIR"
+echo "Target marker : ${TARGET_MARKER:-<none>}"
 echo "Start         : $(date)"
 nvidia-smi -L || true
 

@@ -35,8 +35,25 @@ def _prepare_input(prefix: str, tokenizer, bos_id: int, max_input_tokens: int) -
     return input_ids
 
 
+_FIM_BAN_STRINGS = [
+    "<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>", "<|fim_pad|>",
+    "<|file_sep|>", "<|repo_name|>", "<|im_start|>", "<|im_end|>",
+]
+
+
+def _fim_bad_words_ids(tokenizer):
+    bad, seen = [], set()
+    for t in _FIM_BAN_STRINGS:
+        tid = tokenizer.convert_tokens_to_ids(t)
+        if isinstance(tid, int) and tid >= 0 and tid not in seen:
+            bad.append([tid])
+            seen.add(tid)
+    return bad or None
+
+
 def invoke_batch(model, tokenizer, prefixes: list[str], bos_id: int, max_input_tokens: int,
-                 max_new_tokens: int, device: str, pad_token_id: int) -> list[str]:
+                 max_new_tokens: int, device: str, pad_token_id: int,
+                 bad_words_ids=None) -> list[str]:
     """
     Run batched inference. Pads on left to max length in batch.
     Returns list of generated strings (one per prefix).
@@ -66,6 +83,7 @@ def invoke_batch(model, tokenizer, prefixes: list[str], bos_id: int, max_input_t
             do_sample=False,
             pad_token_id=pad_token_id,
             eos_token_id=tokenizer.eos_token_id,
+            bad_words_ids=bad_words_ids,
         )
 
     preds = []
@@ -99,6 +117,9 @@ def main():
     ap.add_argument("--limit-repos", type=int, default=None,
                     help="Use only first N repos from the split")
     ap.add_argument("--device", type=str, default="cuda")
+    ap.add_argument("--ban-fim-tokens", action="store_true",
+                    help="Forbid Qwen FIM / file-sep / repo-name / chat tokens at decode "
+                         "time (bad_words_ids), matching baselines/rag/test_rag.py.")
     args = ap.parse_args()
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -142,6 +163,7 @@ def main():
         model.config.use_cache = True
 
     bos_id = get_bos_id(tok)
+    bad_words_ids = _fim_bad_words_ids(tok) if args.ban_fim_tokens else None
     em_count = 0
     bleu_sum = 0.0
     edit_sum = 0.0
@@ -163,6 +185,7 @@ def main():
             max_new_tokens=args.max_new_tokens,
             device=args.device,
             pad_token_id=tok.pad_token_id,
+            bad_words_ids=bad_words_ids,
         )
 
         for it, pred in zip(batch_items, preds):

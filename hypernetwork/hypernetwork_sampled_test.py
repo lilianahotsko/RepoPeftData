@@ -37,7 +37,8 @@ def main():
                     help="Path to hypernet_state.pt or output dir (uses last checkpoint)")
     ap.add_argument("--splits-dir", type=str, default=default_dataset,
                     help="Dir with cr_test.json, cr_val.json, etc.")
-    ap.add_argument("--model-name", type=str, default="Qwen/Qwen2.5-Coder-1.5B")
+    ap.add_argument("--model-name", type=str, default=None,
+                    help="Base model (default: checkpoint's base_model, else Qwen/Qwen2.5-Coder-1.5B)")
     ap.add_argument("--max-new-tokens", type=int, default=128)
     ap.add_argument("--max-input-tokens", type=int, default=16384,
                     help="Max input tokens (default 16384 for parity with baselines)")
@@ -103,6 +104,14 @@ def main():
     results_root = Path(str(checkpoint_dir) + "_results")
     splits_dir = Path(args.splits_dir).expanduser().resolve()
 
+    print(f"Loading hypernetwork from {checkpoint_path}")
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    hypernet_config = ckpt["hypernet_config"]
+    if args.model_name is None:
+        args.model_name = hypernet_config.get("base_model", "Qwen/Qwen2.5-Coder-1.5B")
+    target_marker = hypernet_config.get("target_marker", "")
+    print(f"target_marker={target_marker!r}")
+
     print(f"Loading tokenizer and model: {args.model_name}")
     tok = AutoTokenizer.from_pretrained(args.model_name, trust_remote_code=True)
     if tok.pad_token is None:
@@ -120,19 +129,20 @@ def main():
 
     target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "gate_proj", "down_proj"]
     specs = get_module_specs(model, target_modules)
-    rank = 16
-    alpha = 32
+    rank = hypernet_config.get("lora_rank", 16)
+    alpha = hypernet_config.get("alpha", 32)
     replace_with_lora(model, specs, r=rank, alpha=alpha)
 
-    print(f"Loading hypernetwork from {checkpoint_path}")
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    hypernet_config = ckpt["hypernet_config"]
     hidden_dim = hypernet_config.get("hidden_dim", 512)
     hypernet = Hypernetwork(
         input_dim=hypernet_config["input_dim"],
         module_specs=ckpt["module_specs"],
         hidden_dim=hidden_dim,
         rank=hypernet_config["rank"],
+        per_layer=hypernet_config.get("per_layer", False),
+        base_rank=hypernet_config.get("base_rank", 0),
+        ctx_standardize=hypernet_config.get("ctx_standardize", False),
+        constant_ctx=hypernet_config.get("constant_ctx", False),
     )
     hypernet.load_state_dict(ckpt["hypernet_state_dict"])
     hypernet.to(args.device)
@@ -167,7 +177,7 @@ def main():
             emb = it["embedding"]
 
             # Encode prefix, left truncate if needed
-            prefix_ids = tok.encode(prefix, add_special_tokens=False)
+            prefix_ids = tok.encode(prefix + target_marker, add_special_tokens=False)
             input_ids = [bos_id] + prefix_ids
             if len(input_ids) > args.max_input_tokens:
                 input_ids = input_ids[-args.max_input_tokens :]

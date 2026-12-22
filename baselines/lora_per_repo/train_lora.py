@@ -43,10 +43,14 @@ class PrefixTargetDataCollator(DataCollatorForLanguageModeling):
     Masks labels for the prefix; only computes loss on the target part (after marker).
     """
 
-    def __init__(self, tokenizer, target_marker: str = TARGET_MARKER, max_length: int = 2048, **kwargs):
+    def __init__(self, tokenizer, target_marker: str = TARGET_MARKER, max_length: int = 2048,
+                 append_eos: bool = False, **kwargs):
         super().__init__(tokenizer=tokenizer, **kwargs)
         self.target_marker = target_marker
         self.max_length = max_length
+        # pad_token == eos_token, so padding must be masked via attention_mask,
+        # otherwise the appended EOS is masked out with the padding.
+        self.eos_suffix = (tokenizer.eos_token or "") if append_eos else ""
         self.marker_tokens = tokenizer.encode(target_marker, add_special_tokens=False)
         self.marker_with_newline = tokenizer.encode(target_marker + "\n", add_special_tokens=False)
 
@@ -54,7 +58,7 @@ class PrefixTargetDataCollator(DataCollatorForLanguageModeling):
         if isinstance(examples[0], dict):
             formatted_texts = []
             for ex in examples:
-                text = ex["prefix"] + "\n" + self.target_marker + "\n" + ex["target"]
+                text = ex["prefix"] + "\n" + self.target_marker + "\n" + ex["target"] + self.eos_suffix
                 formatted_texts.append(text)
             examples = formatted_texts
 
@@ -70,7 +74,7 @@ class PrefixTargetDataCollator(DataCollatorForLanguageModeling):
                 return_tensors="pt",
             )
             labels = batch["input_ids"].clone()
-            labels[labels == self.tokenizer.pad_token_id] = -100
+            labels[batch["attention_mask"] == 0] = -100
             batch["labels"] = labels
         else:
             batch = super().__call__(examples)
@@ -299,6 +303,8 @@ def main():
     parser.add_argument("--max-oracle-tokens", type=int, default=None,
                         help="Compress oracle context to fit within this token budget (e.g. 6000)")
     parser.add_argument("--no-wandb", action="store_true", help="Disable wandb logging")
+    parser.add_argument("--append-eos", action="store_true",
+                        help="Append EOS to every target and train on it, so the adapter learns to stop.")
     parser.add_argument("--no-eval", action="store_true",
                         help="Disable in-training eval (avoids OOM at long context)")
     parser.add_argument("--model-name", type=str,
@@ -427,6 +433,7 @@ def main():
         tokenizer=tokenizer,
         target_marker=TARGET_MARKER,
         max_length=args.max_seq_length,
+        append_eos=args.append_eos,
         mlm=False,
     )
 

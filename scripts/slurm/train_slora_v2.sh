@@ -26,7 +26,7 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 QNA_PARQUET="${QNA_PARQUET:-$SCRATCH/REPO_DATASET/commit_parquet_hf_smartcap/qna/train.parquet}"
 MODEL_NAME="${MODEL_NAME:-Qwen/Qwen2.5-Coder-1.5B}"
 SUFFIX="${SUFFIX:-h100_v2}"
-OUT_DIR="$CKPT_DIR/SLORA_V2/${SUFFIX}"
+OUT_DIR="${OUT_DIR:-$CKPT_DIR/SLORA_V2/${SUFFIX}}"
 mkdir -p "$OUT_DIR"
 
 EPOCHS="${EPOCHS:-1}"
@@ -43,6 +43,12 @@ EXTRA_ARGS=()
 if [ "$MAX_TRAIN_ROWS" != "0" ]; then
     EXTRA_ARGS+=(--max-train-rows "$MAX_TRAIN_ROWS")
 fi
+# IN_REPO_SPLIT=train restricts the commit parquet to IR-train commits (the
+# rows Code2LoRA-Evo trains on); empty keeps every row.
+IN_REPO_SPLIT="${IN_REPO_SPLIT:-}"
+if [ -n "$IN_REPO_SPLIT" ]; then
+    EXTRA_ARGS+=(--in-repo-split "$IN_REPO_SPLIT")
+fi
 
 echo "===== Train: SLoRA v2 (smart-cap train QnAs) ====="
 echo "Model       : $MODEL_NAME"
@@ -50,6 +56,7 @@ echo "QnA parquet : $QNA_PARQUET"
 echo "Output dir  : $OUT_DIR"
 echo "Rank / Alph : $RANK / $ALPHA"
 echo "Epochs / LR : $EPOCHS / $LR"
+echo "IR split    : ${IN_REPO_SPLIT:-<all>}"
 echo "MAX_SEQ_LEN : $MAX_SEQ_LEN"
 echo "Batch / GA  : $BATCH_SIZE / $GRAD_ACCUM"
 echo "Start       : $(date)"

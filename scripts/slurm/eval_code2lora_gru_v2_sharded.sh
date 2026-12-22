@@ -39,6 +39,11 @@ export HF_HOME="${HF_HOME:-$SCRATCH/REPO_DATASET/.hf_cache}"
 export HUGGINGFACE_HUB_CACHE="${HUGGINGFACE_HUB_CACHE:-$HF_HOME/hub}"
 export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME/hub}"
 
+# $SCRATCH is over quota, so eval outputs go to the project allocation. This
+# mirrors the OUT_ROOT knob in the joint training scripts; override to relocate.
+OUT_ROOT="${OUT_ROOT:-/project/def-yuntian/lhotsko}"
+CKPT_DIR="$OUT_ROOT/TRAINING_CHECKPOINTS"
+
 CKPT="${CKPT:?CKPT is required (path to gru_head.*.pt)}"
 BASE_MODEL="${BASE_MODEL:-Qwen/Qwen2.5-Coder-1.5B}"
 COMMITS_DIR="${COMMITS_DIR:-$SCRATCH/REPO_DATASET/commit_parquet_hf_v2}"
@@ -53,7 +58,7 @@ TASKS_STR="${TASKS:-assert_rhs}"
 read -r -a TASKS_ARR <<< "$TASKS_STR"
 NUM_SHARDS="${NUM_SHARDS:-4}"
 SUFFIX="${SUFFIX:-h100_v2_gru_3ep_best}"
-OUT_DIR="$CKPT_DIR/CODE2LORA_GRU_EVAL_V2/${SUFFIX}"
+OUT_DIR="${OUT_DIR:-$CKPT_DIR/CODE2LORA_GRU_EVAL_V2/${SUFFIX}}"
 mkdir -p "$OUT_DIR"
 
 MAX_INPUT_TOKENS="${MAX_INPUT_TOKENS:-4096}"
@@ -80,6 +85,14 @@ PRED_ARGS=()
 if [ -n "$PREDICTIONS_OUT" ]; then
     PRED_ARGS+=(--predictions-out "${PREDICTIONS_OUT%.jsonl}_${SUITE}_shard${SHARD_I}of${NUM_SHARDS}.jsonl")
 fi
+# Conditioning ablation (own / frozen / swap / mean); GEOMETRY_OUT writes the
+# adapter geometry for the suite and skips scoring.
+CTX_MODE="${CTX_MODE:-own}"
+PRED_ARGS+=(--ctx-mode "$CTX_MODE")
+if [ -n "${GEOMETRY_OUT:-}" ]; then
+    PRED_ARGS+=(--geometry-out "$GEOMETRY_OUT")
+fi
+echo "Ctx mode      : $CTX_MODE"
 
 echo "===== Eval v2 GRU SHARDED  task ${IDX}/${N_TASKS} ====="
 echo "Checkpoint    : $CKPT"

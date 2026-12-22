@@ -791,6 +791,9 @@ def score_suite(
     # ~256 to reproduce the static-snapshot prefix budget on the
     # commit-derived suites; default 0 keeps the QnA's native prefix.
     prefix_max_tokens: int = 0,
+    # Appended verbatim after every assembled prompt (e.g. "\n### Target:\n"
+    # for models SFT-trained on that marker, such as Text2LoRA Code-SFT).
+    target_marker: str = "",
     # ---- Context-injection options (rag / drc) ---------------------------
     context_method: str = "none",   # "none" | "rag" | "drc"
     prompt_format: str = "plain",   # "plain" | "repo_fim"
@@ -1014,6 +1017,8 @@ def score_suite(
                     prompt_format=prompt_format, repo_id=repo_id))
         else:
             prompts = [p["prefix"] for p in pairs]
+        if target_marker:
+            prompts = [pr + target_marker for pr in prompts]
 
         commit_samples: List[Tuple[float, float, float]] = []
         qna_pos_offset = 0
@@ -1225,6 +1230,10 @@ def main() -> None:
                          "avoiding the FIM-degeneracy of naive prepending. "
                          "Output files are tagged '_fim' so they do not "
                          "overwrite the plain baseline.")
+    ap.add_argument("--target-marker", type=str, default="",
+                    help="String appended after every prompt; backslash "
+                         "escapes are decoded (pass '\\n### Target:\\n' for "
+                         "models SFT-trained with that marker).")
     ap.add_argument("--max-new-tokens", type=int, default=64)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--repo-limit", type=int, default=0,
@@ -1402,6 +1411,7 @@ def main() -> None:
             shard_i=args.shard_i,
             num_shards=args.num_shards,
             prefix_max_tokens=args.prefix_max_tokens,
+            target_marker=args.target_marker.encode().decode("unicode_escape"),
             # Context injection
             context_method=args.method if args.method in ("rag", "drc") else "none",
             prompt_format=args.prompt_format,

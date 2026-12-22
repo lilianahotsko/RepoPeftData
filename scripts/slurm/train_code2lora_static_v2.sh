@@ -34,7 +34,7 @@ SNAPSHOTS_DIR="${SNAPSHOTS_DIR:-$SCRATCH/REPO_DATASET/code2lora_snapshots_hf}"
 # OUT_DIR and sweep runs never collide.
 HEAD_HIDDEN="${HEAD_HIDDEN:-1024}"
 SUFFIX="${SUFFIX:-h100_v2_static_3ep_h${HEAD_HIDDEN}}"
-OUT_DIR="$CKPT_DIR/CODE2LORA_STATIC/${SUFFIX}"
+OUT_DIR="${OUT_DIR:-$CKPT_DIR/CODE2LORA_STATIC/${SUFFIX}}"
 mkdir -p "$OUT_DIR"
 
 EPOCHS="${EPOCHS:-3}"
@@ -62,6 +62,13 @@ if [ "$LIMIT_TRAIN_REPOS" != "0" ]; then
 fi
 if [ "$SKIP_EVAL" = "1" ]; then
     EXTRA_ARGS+=(--skip-eval)
+fi
+# Train on the Code2LoRA-Evo training set (every in-repo train commit, each with
+# its own repo_state_embedding): ALL_TRAIN_COMMITS=1 plus the v2 commit parquets.
+if [ "${ALL_TRAIN_COMMITS:-0}" = "1" ]; then
+    EXTRA_ARGS+=(--all-train-commits
+        --train-commits-parquet "${TRAIN_COMMITS_PARQUET:-$SCRATCH/REPO_DATASET/commit_parquet_hf_v2/commits/train.parquet}"
+        --train-qnas-parquet "${TRAIN_QNAS_PARQUET:-$SCRATCH/REPO_DATASET/commit_parquet_hf_smartcap/qna/train.parquet}")
 fi
 
 echo "===== Train: Code2LoRA static v2 ====="

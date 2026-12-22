@@ -45,6 +45,8 @@ def main():
     ap.add_argument("--max-oracle-tokens", type=int, default=None,
                     help="Pass through to train_lora.py (compress oracle context)")
     ap.add_argument("--no-wandb", action="store_true")
+    ap.add_argument("--append-eos", action="store_true",
+                    help="Pass through to train_lora.py")
     ap.add_argument("--no-eval", action="store_true",
                     help="Pass through to train_lora.py (disable in-training eval)")
     ap.add_argument("--model-name", type=str, default="Qwen/Qwen2.5-Coder-1.5B",
@@ -108,6 +110,8 @@ def main():
                     cmd.extend(["--max-oracle-tokens", str(args.max_oracle_tokens)])
                 if args.no_eval:
                     cmd.append("--no-eval")
+                if args.append_eos:
+                    cmd.append("--append-eos")
                 print(f"  Training LoRA for {repo}...")
                 result = subprocess.run(cmd, capture_output=True, text=True)
                 if result.returncode != 0:

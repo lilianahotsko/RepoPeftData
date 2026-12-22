@@ -106,6 +106,13 @@ def main():
                          "prefix (paper default); 'repo_fim' uses Qwen2.5-Coder's "
                          "native <|repo_name|>/<|file_sep|> repo-level format. "
                          "Output file is tagged '_fim'.")
+    ap.add_argument("--target-marker", action="store_true",
+                    help="Append '\\n### Target:\\n' after the prompt, matching the "
+                         "static FFT / sLoRA SFT format. Use with fine-tuned "
+                         "--model-name checkpoints.")
+    ap.add_argument("--adapter", type=str, default=None,
+                    help="Optional PEFT LoRA adapter applied on top of --model-name "
+                         "(e.g. the static sLoRA baseline).")
     ap.add_argument("--max-new-tokens", type=int, default=128)
     ap.add_argument("--max-input-tokens", type=int, default=16384,
                     help="Max input tokens (Qwen2.5-Coder supports 32K)")
@@ -159,6 +166,10 @@ def main():
         args.model_name, trust_remote_code=True,
         torch_dtype=torch.bfloat16, device_map={"": args.device},
     )
+    if args.adapter:
+        from peft import PeftModel
+        print(f"Applying LoRA adapter: {args.adapter}")
+        model = PeftModel.from_pretrained(model, str(Path(args.adapter).expanduser().resolve()))
     model.eval()
     if hasattr(model.config, "use_cache"):
         model.config.use_cache = True
@@ -211,6 +222,8 @@ def main():
 
         rag_prompt = format_rag_prompt(prefix, retrieved,
                                        prompt_format=args.prompt_format, repo=repo)
+        if args.target_marker:
+            rag_prompt += "\n### Target:\n"
 
         prefix_ids = tok.encode(rag_prompt, add_special_tokens=False)
         input_ids = [bos_id] + prefix_ids
@@ -263,6 +276,9 @@ def main():
                     "top_k": args.top_k,
                     "max_input_tokens": args.max_input_tokens,
                     "model_name": args.model_name,
+                    "adapter": args.adapter,
+                    "prompt_format": args.prompt_format,
+                    "target_marker": args.target_marker,
                     "embed_model_name": args.embed_model_name,
                 },
                 "entries": entries,

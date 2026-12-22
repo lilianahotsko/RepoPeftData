@@ -182,10 +182,11 @@ def inject_lora_weights(model: nn.Module, specs: List[ModuleSpec],
     B_by_type = head_out["B"]
     named = dict(model.named_modules())
     for sp in specs:
-        named[sp.full_name].set_lora_weights(
-            A_by_type[sp.type][batch_index],
-            B_by_type[sp.type][batch_index],
-        )
+        A = A_by_type[sp.type][batch_index]
+        B = B_by_type[sp.type][batch_index]
+        if A.dim() == 3:  # per-layer head output: [n_layers, r, in] / [n_layers, out, r]
+            A, B = A[sp.layer_idx], B[sp.layer_idx]
+        named[sp.full_name].set_lora_weights(A, B)
 
 
 def discover_module_types_and_dims(specs: List[ModuleSpec]
@@ -235,6 +236,9 @@ class Code2LoRAHead(nn.Module):
         init_log_scale: float = -3.5,
         num_tasks: int = 0,
         task_dim: int = 64,
+        n_layers: int = 0,
+        per_layer: bool = False,
+        base_rank: int = 0,
     ):
         super().__init__()
         self.input_dim = input_dim
@@ -242,6 +246,16 @@ class Code2LoRAHead(nn.Module):
         self.rank = rank
         self.type_dims = dict(type_dims)
         self.types = sorted(type_dims.keys())
+        # per_layer: a learned layer embedding is added to the trunk output so
+        # every layer gets its own (A, B). base_rank: a learned, input-independent
+        # per-layer LoRA concatenated along the rank axis, so the generated part
+        # only models the context-specific residual. Both need n_layers.
+        self.n_layers = int(n_layers)
+        self.per_layer = bool(per_layer)
+        self.base_rank = int(base_rank)
+        self.lora_rank = rank + self.base_rank
+        if (self.per_layer or self.base_rank) and self.n_layers <= 0:
+            raise ValueError("per_layer / base_rank need n_layers > 0")
         # Multi-task conditioning: when num_tasks>0, a learned task embedding is
         # concatenated to ctx. num_tasks==0 -> identical to the single-task head.
         self.num_tasks = int(num_tasks)
@@ -273,6 +287,17 @@ class Code2LoRAHead(nn.Module):
         self.log_scale_B = nn.ParameterDict({
             t: nn.Parameter(torch.tensor(init_log_scale)) for t in self.types
         })
+        if self.per_layer:
+            self.layer_emb = nn.Embedding(self.n_layers, hidden_dim)
+            nn.init.normal_(self.layer_emb.weight, std=1.0)
+        if self.base_rank:
+            self.base_A = nn.ParameterDict({
+                t: nn.Parameter(torch.randn(self.n_layers, self.base_rank, type_dims[t][0])
+                                / math.sqrt(type_dims[t][0]))
+                for t in self.types})
+            self.base_B = nn.ParameterDict({
+                t: nn.Parameter(torch.zeros(self.n_layers, type_dims[t][1], self.base_rank))
+                for t in self.types})
 
     def forward(self, ctx: torch.Tensor, task_id: Optional[Any] = None
                 ) -> Dict[str, Dict[str, torch.Tensor]]:
@@ -297,14 +322,26 @@ class Code2LoRAHead(nn.Module):
 
         A_out: Dict[str, torch.Tensor] = {}
         B_out: Dict[str, torch.Tensor] = {}
+        if self.per_layer:
+            h = h.unsqueeze(1) + self.layer_emb.weight.unsqueeze(0)  # [B, L, hidden]
+        lead = (-1, self.n_layers) if self.per_layer else (-1,)
         for t in self.types:
             in_f, out_f = self.type_dims[t]
-            A_raw = self.heads_A[t](h).view(-1, self.rank, in_f)
-            B_raw = self.heads_B[t](h).view(-1, out_f, self.rank)
+            A_raw = self.heads_A[t](h).view(*lead, self.rank, in_f)
+            B_raw = self.heads_B[t](h).view(*lead, out_f, self.rank)
             scale_A = torch.exp(self.log_scale_A[t]).clamp(1e-5, 0.3)
             scale_B = torch.exp(self.log_scale_B[t]).clamp(1e-5, 0.3)
             A_out[t] = torch.tanh(A_raw) * scale_A
             B_out[t] = torch.tanh(B_raw) * scale_B
+            if self.base_rank:
+                bsz = A_out[t].shape[0]
+                if not self.per_layer:
+                    A_out[t] = A_out[t].unsqueeze(1).expand(-1, self.n_layers, -1, -1)
+                    B_out[t] = B_out[t].unsqueeze(1).expand(-1, self.n_layers, -1, -1)
+                A_out[t] = torch.cat(
+                    [self.base_A[t].unsqueeze(0).expand(bsz, -1, -1, -1), A_out[t]], dim=-2)
+                B_out[t] = torch.cat(
+                    [self.base_B[t].unsqueeze(0).expand(bsz, -1, -1, -1), B_out[t]], dim=-1)
         return {"A": A_out, "B": B_out}
 
     def config_dict(self) -> Dict[str, Any]:
@@ -316,6 +353,9 @@ class Code2LoRAHead(nn.Module):
             "type_dims": {t: list(v) for t, v in self.type_dims.items()},
             "num_tasks": self.num_tasks,
             "task_dim": self.task_dim,
+            "n_layers": self.n_layers,
+            "per_layer": self.per_layer,
+            "base_rank": self.base_rank,
         }
 
 

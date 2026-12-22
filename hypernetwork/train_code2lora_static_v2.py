@@ -120,8 +120,9 @@ class StaticSnapshotDataset(Dataset):
         return len(self.repo_ids)
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
-        r = self.repo_ids[idx]
-        snap = self.snapshots[r]
+        key = self.repo_ids[idx]
+        snap = self.snapshots[key]
+        r = snap.get("repo", key)
         sha = snap["sha"]
         pairs = list(self.qnas.get((r, sha), []))
         if not pairs:
@@ -257,10 +258,14 @@ def evaluate_suite(
 # Main
 # ---------------------------------------------------------------------------
 
-def _anchor_map_from_train(snap_rows) -> Dict[str, Dict[str, Any]]:
+def _anchor_map_from_train(snap_rows, per_commit: bool = False) -> Dict[str, Dict[str, Any]]:
+    """One snapshot per repo (anchor), or with ``per_commit`` one per (repo, commit)
+    keyed ``repo@sha``."""
     out: Dict[str, Dict[str, Any]] = {}
     for sr in snap_rows:
-        out[sr.repo_id] = {
+        key = f"{sr.repo_id}@{sr.commit_sha}" if per_commit else sr.repo_id
+        out[key] = {
+            "repo": sr.repo_id,
             "sha": sr.commit_sha,
             "commit_index": sr.commit_index,
             "emb": sr.repo_state_embedding,
@@ -293,7 +298,18 @@ def main() -> None:
                     default="/scratch/lhotsko/REPO_DATASET/code2lora_snapshots_hf")
     ap.add_argument("--output-dir", required=True,
                     help="Where to dump checkpoints + metrics.")
+    ap.add_argument("--train-commits-parquet", default=None,
+                    help="Training commits parquet (default: <snapshots-dir>/commits/train.parquet).")
+    ap.add_argument("--train-qnas-parquet", default=None,
+                    help="Training QnA parquet (default: <snapshots-dir>/qna/train.parquet).")
+    ap.add_argument("--all-train-commits", action="store_true",
+                    help="Train on every in_repo_split=='train' commit that has QnAs, each "
+                         "conditioned on its own repo_state_embedding, instead of one anchor "
+                         "per repo. With the v2 commit parquets this is the Code2LoRA-Evo "
+                         "training set.")
     ap.add_argument("--model-name", default=DEFAULT_MODEL)
+    ap.add_argument("--replay-manifest", help="Ordered JSON list of [repo, example count] "
+                    "pairs. Stop at the specified exposure, retaining the full LR schedule.")
     ap.add_argument("--target-modules", nargs="+", default=DEFAULT_TARGET_MODULES)
 
     # head hyperparameters
@@ -360,19 +376,58 @@ def main() -> None:
     torch.manual_seed(args.seed)
 
     # ---- Load training set ----
-    print("Loading training snapshots ...", flush=True)
-    train_snap = load_snapshot_rows(snap_dir / "commits" / "train.parquet")
+    commits_pq = Path(args.train_commits_parquet or snap_dir / "commits" / "train.parquet")
+    qnas_pq = Path(args.train_qnas_parquet or snap_dir / "qna" / "train.parquet")
+    train_splits = ["train"] if args.all_train_commits else None
+    print(f"Loading training snapshots {commits_pq} ...", flush=True)
+    train_snap = load_snapshot_rows(commits_pq, in_repo_splits=train_splits)
     if args.limit_train_repos:
-        train_snap = train_snap[: args.limit_train_repos]
-    anchor_map = _anchor_map_from_train(train_snap)
-    print(f"  {len(anchor_map)} train repos", flush=True)
-    print("Loading training QnAs ...", flush=True)
-    train_qnas = load_qna_rows(snap_dir / "qna" / "train.parquet")
+        if args.all_train_commits:
+            keep = set(sorted({sr.repo_id for sr in train_snap})[: args.limit_train_repos])
+            train_snap = [sr for sr in train_snap if sr.repo_id in keep]
+        else:
+            train_snap = train_snap[: args.limit_train_repos]
+    anchor_map = _anchor_map_from_train(train_snap, per_commit=args.all_train_commits)
+    print(f"  {len({v['repo'] for v in anchor_map.values()})} train repos, "
+          f"{len(anchor_map)} snapshots", flush=True)
+    print(f"Loading training QnAs {qnas_pq} ...", flush=True)
+    train_qnas = load_qna_rows(qnas_pq, in_repo_splits=train_splits)
     qnas_train = _group_qnas_by_key(train_qnas)
+    del train_qnas
+    if args.all_train_commits:
+        anchor_map = {k: v for k, v in anchor_map.items()
+                      if (v["repo"], v["sha"]) in qnas_train}
+        snap_keys = {(v["repo"], v["sha"]) for v in anchor_map.values()}
+        qnas_train = {k: v for k, v in qnas_train.items() if k in snap_keys}
     print(f"  {sum(len(v) for v in qnas_train.values())} QnA pairs across "
-          f"{len(qnas_train)} (repo, commit) keys", flush=True)
+          f"{len(qnas_train)} (repo, commit) keys; {len(anchor_map)} training snapshots",
+          flush=True)
 
     repo_ids = sorted(anchor_map.keys())
+    replay_order = None
+    if args.replay_manifest:
+        if not args.all_train_commits or args.grad_accum != 1:
+            raise ValueError("Replay requires per-commit training and grad_accum=1")
+        manifest = json.loads(Path(args.replay_manifest).read_text())
+        positions = {repo: i for i, (repo, _) in enumerate(manifest)}
+        if not manifest or len(positions) != len(manifest):
+            raise ValueError("Empty or duplicate replay manifest")
+        counts = dict.fromkeys(positions, 0)
+        selected = []
+        for i, key in enumerate(repo_ids):
+            snap = anchor_map[key]
+            repo = snap["repo"]
+            if repo in positions:
+                n = len(qnas_train[repo, snap["sha"]])
+                if n > args.max_qna_per_snapshot:
+                    raise ValueError("Replay would subsample a commit")
+                counts[repo] += n
+                selected.append((positions[repo], snap["commit_index"], i))
+        if counts != dict(manifest):
+            raise ValueError("Replay counts differ from reference run")
+        replay_order = [i for _, _, i in sorted(selected)]
+        print(f"Replay: {len(positions)} repositories, {len(selected)} commits, "
+              f"{sum(counts.values())} examples", flush=True)
     ds = StaticSnapshotDataset(
         snapshots_by_repo=anchor_map,
         qnas_by_key=qnas_train,
@@ -461,8 +516,11 @@ def main() -> None:
     # actually receiving gradient.
     run_task_counts: Dict[str, int] = {}
     for epoch in range(args.epochs):
-        order = list(range(len(ds)))
-        random.shuffle(order)
+        if replay_order is None:
+            order = list(range(len(ds)))
+            random.shuffle(order)
+        else:
+            order = replay_order
         head.train()
         running_loss = 0.0
         running_n = 0
@@ -546,6 +604,13 @@ def main() -> None:
                          best_eval_ref=[best_eval],
                          global_step=global_step, epoch=epoch)
                 best_eval = min(best_eval, metrics_log[-1].get("eval_loss", float("inf")))
+
+        if replay_order is not None:
+            if sum(run_task_counts.values()) != sum(counts.values()):
+                raise ValueError("Replay training example count mismatch")
+            path = _save_ckpt(out_dir, head, head.type_dims, args, name="replay")
+            print(f"Saved {path} after {global_step} steps: {run_task_counts}", flush=True)
+            return
 
         # End of epoch: ALWAYS save the checkpoint FIRST, then (optionally)
         # validate. The epoch's weights are persisted even if eval is skipped

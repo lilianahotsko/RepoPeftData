@@ -53,8 +53,23 @@ def generate_lora_for_repo(hypermod, code_emb, layer_indices, device):
     return lora_sd
 
 
+_QWEN_BAD_TOKENS = (
+    "<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>", "<|fim_pad|>",
+    "<|file_sep|>", "<|repo_name|>", "<|im_start|>", "<|im_end|>",
+)
+
+
+def qwen_bad_words_ids(tokenizer):
+    ids = []
+    for t in _QWEN_BAD_TOKENS:
+        tid = tokenizer.convert_tokens_to_ids(t)
+        if isinstance(tid, int) and tid >= 0 and [tid] not in ids:
+            ids.append([tid])
+    return ids or None
+
+
 def invoke_batch(model, tokenizer, prefixes, bos_id, max_input_tokens,
-                 max_new_tokens, device, pad_token_id):
+                 max_new_tokens, device, pad_token_id, bad_words_ids=None):
     """Left-padded batched greedy inference."""
     if not prefixes:
         return []
@@ -78,6 +93,7 @@ def invoke_batch(model, tokenizer, prefixes, bos_id, max_input_tokens,
         do_sample=False,
         pad_token_id=pad_token_id,
         eos_token_id=tokenizer.eos_token_id,
+        bad_words_ids=bad_words_ids,
     )
     return [tokenizer.decode(gen[max_len:].tolist(), skip_special_tokens=True)
             for gen in out]
@@ -102,6 +118,12 @@ def main():
                     help="Dir with pre-built oracle contexts")
     ap.add_argument("--max-oracle-tokens", type=int, default=None,
                     help="Compress oracle context to fit within this token budget")
+    ap.add_argument("--target-marker", action="store_true",
+                    help="Append '\\n### Target:\\n' to each prefix (the Code-SFT "
+                         "training format).")
+    ap.add_argument("--fim-ban", action="store_true",
+                    help="Forbid FIM / file-sep / repo-name / chat tokens at decode "
+                         "time, as in the other static-track baselines.")
     ap.add_argument("--device", type=str, default="cuda")
     args = ap.parse_args()
 
@@ -204,6 +226,7 @@ def main():
     # ── Evaluate per repo ─────────────────────────────────────────────────────
     bos_id = get_bos_id(tokenizer)
     pad_token_id = tokenizer.pad_token_id or tokenizer.eos_token_id
+    bad_words_ids = qwen_bad_words_ids(tokenizer) if args.fim_ban else None
     em_count = 0
     bleu_sum = 0.0
     edit_sum = 0.0
@@ -226,7 +249,8 @@ def main():
         set_peft_model_state_dict(model, lora_sd)
 
         repo_pairs = repo_items[repo_name]
-        prefixes = [p["prefix"] for p in repo_pairs]
+        marker = "\n### Target:\n" if args.target_marker else ""
+        prefixes = [p["prefix"] + marker for p in repo_pairs]
         targets = [p["target"] for p in repo_pairs]
 
         for start in range(0, len(prefixes), args.batch_size):
@@ -240,6 +264,7 @@ def main():
                 max_new_tokens=args.max_new_tokens,
                 device=str(device),
                 pad_token_id=pad_token_id,
+                bad_words_ids=bad_words_ids,
             )
 
             for pred_raw, target in zip(preds, batch_targets):

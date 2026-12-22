@@ -62,6 +62,18 @@ try:
 except ImportError:  # pragma: no cover
     _HAS_PYARROW = False
 
+# Conceptual-framing prompts (shared with the sync Stage-A probe generator).
+try:
+    from create_dataset.qa_concept_prompts import (  # type: ignore
+        CONCEPT_CATEGORIES, concept_select_categories, concept_system_prompt,
+        concept_user_prompt,
+    )
+except ImportError:  # when run as a script (cwd on sys.path, no package ctx)
+    from qa_concept_prompts import (  # type: ignore
+        CONCEPT_CATEGORIES, concept_select_categories, concept_system_prompt,
+        concept_user_prompt,
+    )
+
 
 # --------------------------------------------------------------------------- #
 # Constants
@@ -134,6 +146,28 @@ def _select_categories(n: int) -> List[str]:
     n = max(1, min(n, len(CATEGORY_PRIORITY)))
     chosen = set(CATEGORY_PRIORITY[:n])
     return [c for c in CATEGORIES if c in chosen]
+
+
+def _framing_cfg(framing: str, neutral: bool) -> Dict[str, Any]:
+    """Resolve the prompt/category functions for the requested QA framing.
+
+    ``delta`` (default) is the original verbatim-detail framing and is
+    byte-identical to the pre-existing behaviour. ``concept`` uses the shared
+    conceptual/understanding rubric (optionally with the anti-leak rule).
+    """
+    if framing == "concept":
+        return {
+            "system": concept_system_prompt(neutral),
+            "categories_all": CONCEPT_CATEGORIES,
+            "select": concept_select_categories,
+            "user": concept_user_prompt,
+        }
+    return {
+        "system": SYSTEM_PROMPT,
+        "categories_all": CATEGORIES,
+        "select": _select_categories,
+        "user": build_user_prompt,
+    }
 
 
 def build_user_prompt(repo_id: str, commit_sha: str, diff: str,
@@ -259,7 +293,9 @@ def _truncate_diff(diff: str, max_chars: int) -> str:
 
 
 def _fit_diff_to_tokens(diff: str, repo_id: str, commit_sha: str,
-                        categories: List[str], max_input_tokens: int) -> str:
+                        categories: List[str], max_input_tokens: int,
+                        system_prompt: str = SYSTEM_PROMPT,
+                        user_fn=build_user_prompt) -> str:
     """Trim the diff so the whole request (system + user) fits the token budget.
 
     The prompt overhead (system prompt + instruction template + repo/sha) is
@@ -268,9 +304,9 @@ def _fit_diff_to_tokens(diff: str, repo_id: str, commit_sha: str,
     """
     if max_input_tokens <= 0:
         return diff
-    overhead = (_count_tokens(SYSTEM_PROMPT)
-                + _count_tokens(build_user_prompt(repo_id, commit_sha, "",
-                                                   categories))
+    overhead = (_count_tokens(system_prompt)
+                + _count_tokens(user_fn(repo_id, commit_sha, "",
+                                        categories))
                 + 8)  # per-message formatting slack
     budget = max_input_tokens - overhead
     if budget <= 0:
@@ -401,6 +437,19 @@ def _sample_repo_commits(rows: List[Dict[str, Any]], cap: int,
     return picked
 
 
+def _load_restrict_keys(path: Optional[str]) -> Optional[set]:
+    """Load a JSONL of {repo_id, commit_sha} into a set of tuples (or None)."""
+    if not path:
+        return None
+    keys = set()
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            rec = json.loads(line)
+            keys.add((rec["repo_id"], rec["commit_sha"]))
+    print(f"[restrict] loaded {len(keys)} (repo, commit) keys from {path}")
+    return keys
+
+
 def iter_commits(
     commits_dir: Path,
     splits: List[str],
@@ -412,6 +461,7 @@ def iter_commits(
     max_commits_per_repo: int = 0,
     stratify_splits: bool = False,
     min_eval_commits: int = 2,
+    restrict_keys: Optional[set] = None,
 ) -> Iterator[Dict[str, Any]]:
     """Yield one work item per kept commit across the requested split files.
 
@@ -435,6 +485,9 @@ def iter_commits(
         for row in table.to_pylist():
             repo_id = row["repo_id"]
             if repos_filter is not None and repo_id not in repos_filter:
+                continue
+            if (restrict_keys is not None and
+                    (repo_id, row["commit_sha"]) not in restrict_keys):
                 continue
             diff = row["production_code_diff"] or ""
             if skip_empty_diff and not diff.strip():
@@ -472,19 +525,22 @@ def iter_commits(
 # --------------------------------------------------------------------------- #
 
 def build_request_body(item: Dict[str, Any], args) -> "Tuple[Dict[str, Any], int]":
+    cfg = _framing_cfg(getattr(args, "framing", "delta"),
+                       getattr(args, "neutral", False))
     n = _target_qna_count(item["diff"], args)
-    categories = _select_categories(n)
+    categories = cfg["select"](n)
     diff = _fit_diff_to_tokens(
         item["diff"], item["repo_id"], item["commit_sha"],
         categories, getattr(args, "max_input_tokens", 4000),
+        system_prompt=cfg["system"], user_fn=cfg["user"],
     )
     body: Dict[str, Any] = {
         "model": args.model,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": cfg["system"]},
             {
                 "role": "user",
-                "content": build_user_prompt(
+                "content": cfg["user"](
                     item["repo_id"], item["commit_sha"], diff, categories,
                 ),
             },
@@ -548,6 +604,7 @@ def cmd_submit(args) -> None:
         max_commits_per_repo=args.max_commits_per_repo,
         stratify_splits=args.stratify_splits,
         min_eval_commits=args.min_eval_commits,
+        restrict_keys=_load_restrict_keys(getattr(args, "restrict_keys", None)),
     )
 
     # Write request JSONL shards + a parallel meta JSONL (custom_id -> identity).
@@ -626,6 +683,8 @@ def cmd_submit(args) -> None:
 
     base_manifest = {
         "model": args.model,
+        "framing": getattr(args, "framing", "delta"),
+        "neutral": getattr(args, "neutral", False),
         "qnas_per_commit": args.qnas_per_commit,
         "adaptive_qnas": getattr(args, "adaptive_qnas", False),
         "qnas_min": getattr(args, "qnas_min", args.qnas_per_commit),
@@ -747,8 +806,10 @@ def _load_meta(work_dir: Path) -> Dict[str, Dict[str, Any]]:
     return meta
 
 
-def _parse_content(content: str, qnas_per_commit: int) -> List[Dict[str, str]]:
+def _parse_content(content: str, qnas_per_commit: int,
+                   valid_categories: Optional[List[str]] = None) -> List[Dict[str, str]]:
     """Parse the model's JSON content into a clean list of QnA dicts."""
+    cats = valid_categories if valid_categories is not None else CATEGORIES
     try:
         obj = json.loads(content)
     except (json.JSONDecodeError, TypeError):
@@ -765,8 +826,8 @@ def _parse_content(content: str, qnas_per_commit: int) -> List[Dict[str, str]]:
         if not question or not answer:
             continue
         category = str(q.get("category", "")).strip()
-        if category not in CATEGORIES:
-            category = CATEGORIES[i % len(CATEGORIES)]
+        if category not in cats:
+            category = cats[i % len(cats)]
         out.append({"category": category, "question": question, "answer": answer})
     return out
 
@@ -843,6 +904,9 @@ def cmd_fetch(args) -> None:
     qnas_per_commit = manifest.get("parse_cap",
                                    manifest.get("qnas_per_commit",
                                                 args.qnas_per_commit))
+    framing = manifest.get("framing", "delta")
+    valid_categories = (CONCEPT_CATEGORIES if framing == "concept" else CATEGORIES)
+    print(f"[fetch] framing={framing}")
     client = get_client()
     meta = _load_meta(work_dir)
 
@@ -880,7 +944,7 @@ def cmd_fetch(args) -> None:
                 fail_f.write(json.dumps({"custom_id": cid,
                                          "error": "no content"}) + "\n")
                 continue
-            qnas = _parse_content(content, qnas_per_commit)
+            qnas = _parse_content(content, qnas_per_commit, valid_categories)
             if not qnas:
                 n_fail += 1
                 fail_f.write(json.dumps({"custom_id": cid,
@@ -940,6 +1004,7 @@ def cmd_sync(args) -> None:
         max_commits_per_repo=args.max_commits_per_repo,
         stratify_splits=args.stratify_splits,
         min_eval_commits=args.min_eval_commits,
+        restrict_keys=_load_restrict_keys(getattr(args, "restrict_keys", None)),
     ))
     total = len(items)
     print(f"[sync] {total} commits -> {args.concurrency} workers, model={args.model}")
@@ -953,6 +1018,9 @@ def cmd_sync(args) -> None:
     lock = threading.Lock()
 
     parse_cap = _parse_cap(args)
+    _sync_valid_cats = (CONCEPT_CATEGORIES
+                        if getattr(args, "framing", "delta") == "concept"
+                        else CATEGORIES)
 
     def work(item: Dict[str, Any]):
         body, _ = build_request_body(item, args)
@@ -965,7 +1033,7 @@ def cmd_sync(args) -> None:
                 last = ("error", str(e)[:300])
                 time.sleep(1.5 * (attempt + 1))
                 continue
-            qnas = _parse_content(content, parse_cap)
+            qnas = _parse_content(content, parse_cap, _sync_valid_cats)
             if qnas:
                 return ("ok", item, qnas)
             # Empty/unparseable content is usually transient; retry.
@@ -1040,6 +1108,12 @@ def _add_common_submit_args(p: argparse.ArgumentParser) -> None:
                    default=["train", "cr_val", "cr_test"],
                    help="split files to process (default: train cr_val cr_test)")
     p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--framing", choices=["delta", "concept"], default="delta",
+                   help="QA framing: 'delta' (original verbatim-detail) or "
+                        "'concept' (high-level understanding/rationale)")
+    p.add_argument("--neutral", action="store_true",
+                   help="concept framing only: append the anti-leak rule so the "
+                        "question does not reveal the chosen approach")
     p.add_argument("--qnas-per-commit", type=int, default=DEFAULT_QNAS_PER_COMMIT,
                    help="fixed number of QnAs per commit (when not adaptive)")
     p.add_argument("--adaptive-qnas", action="store_true",
@@ -1062,6 +1136,9 @@ def _add_common_submit_args(p: argparse.ArgumentParser) -> None:
                    help="include commits whose production_code_diff is empty")
     p.add_argument("--repos", nargs="*", default=None,
                    help="optional repo_id allow-list (e.g. MrPowers/chispa)")
+    p.add_argument("--restrict-keys", default=None,
+                   help="optional JSONL of {repo_id, commit_sha} to restrict "
+                        "generation to exactly those commits")
     p.add_argument("--max-commits-per-repo", type=int, default=0,
                    help="cap commits per repo, sampled evenly across the repo's "
                         "timeline (0 = no cap). ~15 yields ~70k QnAs at 10/commit.")

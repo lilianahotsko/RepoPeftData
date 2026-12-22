@@ -330,9 +330,9 @@ def get_bos_id(tok):
     return tok.pad_token_id
 
 
-def prepare_tokens_and_labels(prefix, target, tok, add_eos=True):
+def prepare_tokens_and_labels(prefix, target, tok, add_eos=True, target_marker=""):
 
-    prefix_ids = tok.encode(prefix, add_special_tokens=False)
+    prefix_ids = tok.encode(prefix + target_marker, add_special_tokens=False)
     target_ids = tok.encode(target, add_special_tokens=False)
 
     if add_eos and tok.eos_token_id is not None:
@@ -468,9 +468,13 @@ def inject_lora_weights(model: nn.Module, module_specs, hyper_out: Dict[str, Any
     do_dbg = _should_debug_print()
     n_injected = 0
     a_norms, b_norms = [], []
-    for full_name, _, t, _, _ in module_specs:
-        A0 = Ashared[t][batch_index].to(device=device)  # [r, in_f]
-        B0 = Bshared[t][batch_index].to(device=device)  # [out_f, r]
+    for full_name, layer_idx, t, _, _ in module_specs:
+        A0 = Ashared[t][batch_index]
+        B0 = Bshared[t][batch_index]
+        if A0.dim() == 3:  # per-layer output: [n_layers, r, in_f] / [n_layers, out_f, r]
+            A0, B0 = A0[layer_idx], B0[layer_idx]
+        A0 = A0.to(device=device)  # [r, in_f]
+        B0 = B0.to(device=device)  # [out_f, r]
         named[full_name].set_lora_weights(A0, B0)
         n_injected += 1
         if do_dbg:
@@ -483,11 +487,35 @@ def inject_lora_weights(model: nn.Module, module_specs, hyper_out: Dict[str, Any
 
 
 class Hypernetwork(nn.Module):
-    def __init__(self, input_dim, module_specs, hidden_dim, rank):
+    def __init__(self, input_dim, module_specs, hidden_dim, rank, per_layer=False,
+                 base_rank=0, ctx_standardize=False, constant_ctx=False):
         super().__init__()
         self.rank = rank
         self.input_dim = input_dim
-        self.hidden_dim = hidden_dim 
+        self.hidden_dim = hidden_dim
+        # per_layer: a learned layer embedding is added to the trunk output and
+        # the shared heads run once per layer, so every layer gets its own A/B
+        # (otherwise one A/B per module type is reused in all layers).
+        self.per_layer = bool(per_layer)
+        self.n_layers = max(s[1] for s in module_specs) + 1
+        if self.per_layer:
+            self.layer_emb = nn.Embedding(self.n_layers, hidden_dim)
+            nn.init.normal_(self.layer_emb.weight, std=1.0)
+        # ctx_standardize: z-score the (L2-normalised) repo embedding with
+        # training-set statistics (set via set_ctx_stats; stored as buffers).
+        # Repo embeddings share ~95% of their norm, which otherwise swamps the
+        # repo-specific part.
+        self.ctx_standardize = bool(ctx_standardize)
+        if self.ctx_standardize:
+            self.register_buffer("ctx_mean", torch.zeros(input_dim))
+            self.register_buffer("ctx_std", torch.ones(input_dim))
+        # constant_ctx: ablation that removes the conditioning (zero input).
+        self.constant_ctx = bool(constant_ctx)
+        # base_rank: a learned, input-independent per-layer LoRA concatenated
+        # (along the rank axis) with the generated one, so the generated part
+        # only has to model the repo-specific residual.
+        self.base_rank = int(base_rank)
+        self.lora_rank = rank + self.base_rank
 
         # self.ctx_norm = nn.LayerNorm(input_dim)
 
@@ -512,6 +540,21 @@ class Hypernetwork(nn.Module):
         self.log_scale_A = nn.ParameterDict({t: nn.Parameter(torch.tensor(-3.5)) for t in self.types})
         self.log_scale_B = nn.ParameterDict({t: nn.Parameter(torch.tensor(-3.5)) for t in self.types})
 
+        if self.base_rank:
+            self.base_A = nn.ParameterDict({
+                t: nn.Parameter(torch.randn(self.n_layers, self.base_rank, type_shapes[t][0])
+                                / math.sqrt(type_shapes[t][0]))
+                for t in self.types})
+            self.base_B = nn.ParameterDict({
+                t: nn.Parameter(torch.zeros(self.n_layers, type_shapes[t][1], self.base_rank))
+                for t in self.types})
+
+    @torch.no_grad()
+    def set_ctx_stats(self, embs: torch.Tensor):
+        """embs: [n_repos, dim] L2-normalised training-repo embeddings."""
+        self.ctx_mean.copy_(embs.mean(0))
+        self.ctx_std.copy_(embs.std(0).clamp_min(1e-6))
+
     def forward(self, ctx: torch.Tensor):
         do_dbg = _should_debug_print()
 
@@ -520,8 +563,13 @@ class Hypernetwork(nn.Module):
             ctx = torch.max(ctx, dim=1).values
 
         # ctx = self.ctx_norm(ctx.float())
-        
-        h = self.trunk(ctx.float())
+        ctx = ctx.float()
+        if self.ctx_standardize:
+            ctx = (ctx - self.ctx_mean) / self.ctx_std
+        if self.constant_ctx:
+            ctx = torch.zeros_like(ctx)
+
+        h = self.trunk(ctx)
         h = F.normalize(h, p=2, dim=-1) * math.sqrt(self.hidden_dim)
 
         if do_dbg:
@@ -532,17 +580,27 @@ class Hypernetwork(nn.Module):
         A = {}
         B = {}
         any_nan = False
+        if self.per_layer:
+            h = h.unsqueeze(1) + self.layer_emb.weight.unsqueeze(0)  # [B, L, hidden]
+        lead = (-1, self.n_layers) if self.per_layer else (-1,)
 
         for t in self.types:
             in_f, out_f = self.type_shapes[t]
-            A_raw = self.heads_A[t](h).view(-1, self.rank, in_f)
-            B_raw = self.heads_B[t](h).view(-1, out_f, self.rank)
+            A_raw = self.heads_A[t](h).view(*lead, self.rank, in_f)
+            B_raw = self.heads_B[t](h).view(*lead, out_f, self.rank)
 
             scale_A = torch.exp(self.log_scale_A[t]).clamp(1e-5, 0.3)
             scale_B = torch.exp(self.log_scale_B[t]).clamp(1e-5, 0.3)
 
             A[t] = torch.tanh(A_raw) * scale_A
             B[t] = torch.tanh(B_raw) * scale_B
+            if self.base_rank:
+                bsz = A[t].shape[0]
+                if not self.per_layer:
+                    A[t] = A[t].unsqueeze(1).expand(-1, self.n_layers, -1, -1)
+                    B[t] = B[t].unsqueeze(1).expand(-1, self.n_layers, -1, -1)
+                A[t] = torch.cat([self.base_A[t].unsqueeze(0).expand(bsz, -1, -1, -1), A[t]], dim=-2)
+                B[t] = torch.cat([self.base_B[t].unsqueeze(0).expand(bsz, -1, -1, -1), B[t]], dim=-1)
 
             if torch.isnan(A[t]).any() or torch.isnan(B[t]).any():
                 any_nan = True
@@ -782,6 +840,11 @@ class SaveHypernetCallback(TrainerCallback):
                 "rank": self.hypernet.rank,
                 "types": self.hypernet.types,
                 "type_shapes": self.hypernet.type_shapes,
+                "per_layer": self.hypernet.per_layer,
+                "base_rank": self.hypernet.base_rank,
+                "ctx_standardize": self.hypernet.ctx_standardize,
+                "constant_ctx": self.hypernet.constant_ctx,
+                **getattr(self.hypernet, "extra_config", {}),
             }
         }
 
@@ -817,6 +880,11 @@ class SaveBestHypernetCallback(TrainerCallback):
                 "rank": self.hypernet.rank,
                 "types": self.hypernet.types,
                 "type_shapes": self.hypernet.type_shapes,
+                "per_layer": self.hypernet.per_layer,
+                "base_rank": self.hypernet.base_rank,
+                "ctx_standardize": self.hypernet.ctx_standardize,
+                "constant_ctx": self.hypernet.constant_ctx,
+                **getattr(self.hypernet, "extra_config", {}),
             }
         }
 
@@ -832,7 +900,7 @@ class SaveBestHypernetCallback(TrainerCallback):
             print(f"Saved best hypernet (eval_loss={eval_loss:.4f}) -> {path}")
 
 
-def prepare_training_items(raw_items, tok):
+def prepare_training_items(raw_items, tok, target_marker=""):
     out = []
     for it in raw_items:
         repo = it.get("repo", "")
@@ -843,7 +911,7 @@ def prepare_training_items(raw_items, tok):
         if it.get("repo_embedding") is None:
             continue
 
-        tl = prepare_tokens_and_labels(prefix, target, tok, add_eos=True)
+        tl = prepare_tokens_and_labels(prefix, target, tok, add_eos=True, target_marker=target_marker)
 
         out.append({
             "repo": repo,
@@ -896,6 +964,19 @@ def main():
                     help="Dir with pre-built oracle contexts")
 
     ap.add_argument("--hidden-dim", type=int, default=512)
+    ap.add_argument("--per-layer", action="store_true",
+                    help="Generate a separate A/B for every layer (learned layer "
+                         "embedding + shared heads) instead of one A/B per module type.")
+    ap.add_argument("--base-rank", type=int, default=0,
+                    help="Rank of a learned input-independent per-layer base LoRA added to "
+                         "the generated one (LoRA wrappers get rank + base_rank).")
+    ap.add_argument("--ctx-standardize", action="store_true",
+                    help="Z-score repo embeddings with training-repo statistics.")
+    ap.add_argument("--constant-ctx", action="store_true",
+                    help="Ablation: replace the repo embedding by a constant.")
+    ap.add_argument("--target-marker", type=str, default="",
+                    help="String appended to every prefix (e.g. '\\n### Target:\\n' "
+                         "to match the FFT prompt format). Backslash escapes are decoded.")
 
     ap.add_argument("--grad-accum", type=int, default=1)
     ap.add_argument("--lr", type=float, default=1e-4)
@@ -908,6 +989,7 @@ def main():
                     help="Only check embedding status across repos and exit")
 
     args = ap.parse_args()
+    args.target_marker = args.target_marker.encode().decode("unicode_escape")
 
     splits_dir = Path(args.splits_dir).expanduser().resolve()
     repos_root = splits_dir / "repositories"
@@ -987,8 +1069,9 @@ def main():
 
     target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "gate_proj", "down_proj"]
     specs = get_module_specs(model, target_modules)
-    replace_with_lora(model, specs, r=args.rank, alpha=args.alpha)
-    print(f"Replaced {len(specs)} modules with LoRA wrappers (rank={args.rank})")
+    lora_rank = args.rank + args.base_rank
+    replace_with_lora(model, specs, r=lora_rank, alpha=args.alpha)
+    print(f"Replaced {len(specs)} modules with LoRA wrappers (rank={lora_rank})")
 
     # Print breakdown by module type
     from collections import Counter
@@ -996,13 +1079,13 @@ def main():
     for mtype, cnt in sorted(type_counts.items()):
         shape = next((s[3], s[4]) for s in specs if s[2] == mtype)
         print(f"  [DEBUG] LoRA type={mtype}: count={cnt}  in_features={shape[0]}  out_features={shape[1]}")
-    print(f"  [DEBUG] LoRA alpha={args.alpha}  scale={float(args.alpha)/float(args.rank):.2f}", flush=True)
+    print(f"  [DEBUG] LoRA alpha={args.alpha}  scale={float(args.alpha)/float(lora_rank):.2f}", flush=True)
 
     print(f"Loaded from {splits_dir}: train={len(train_items)} eval={len(eval_items)} test={len(test_items)} examples")
 
-    train_items = prepare_training_items(train_items, tok)
-    eval_items = prepare_training_items(eval_items, tok)
-    test_items = prepare_training_items(test_items, tok)
+    train_items = prepare_training_items(train_items, tok, args.target_marker)
+    eval_items = prepare_training_items(eval_items, tok, args.target_marker)
+    test_items = prepare_training_items(test_items, tok, args.target_marker)
     print(f"[DEBUG] After prepare_training_items: train={len(train_items)}  eval={len(eval_items)}  test={len(test_items)}")
 
     all_items = train_items + eval_items + test_items
@@ -1041,7 +1124,24 @@ def main():
         module_specs=specs,
         hidden_dim=args.hidden_dim,
         rank=args.rank,
+        per_layer=args.per_layer,
+        base_rank=args.base_rank,
+        ctx_standardize=args.ctx_standardize,
+        constant_ctx=args.constant_ctx,
     ).cuda()
+    if args.ctx_standardize:
+        train_embs = {}
+        for it in train_items:
+            train_embs.setdefault(it["repo"], it["repo_embedding"])
+        E = F.normalize(torch.tensor(list(train_embs.values()), dtype=torch.float32), p=2, dim=-1)
+        hypernet.set_ctx_stats(E.cuda())
+        print(f"ctx standardisation from {len(train_embs)} training repos")
+    hypernet.extra_config = {
+        "lora_rank": lora_rank,
+        "alpha": args.alpha,
+        "target_marker": args.target_marker,
+        "base_model": args.model_name,
+    }
 
     n_hypernet_params = sum(p.numel() for p in hypernet.parameters())
     print(f"Hypernet params: {n_hypernet_params:,}")

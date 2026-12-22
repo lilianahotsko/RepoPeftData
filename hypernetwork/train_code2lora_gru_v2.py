@@ -134,6 +134,9 @@ def _tokenize_lm_batch(tokenizer, prefixes: List[str], targets: List[str],
 # Per-repo rollout (training step)
 # ---------------------------------------------------------------------------
 
+_OOM_SKIPS = [0]
+
+
 def _bptt_detach(h: torch.Tensor) -> torch.Tensor:
     return h.detach().requires_grad_(False)
 
@@ -167,6 +170,7 @@ def train_one_repo(
         return 0.0, 0, 0, {}
 
     base_model.eval()
+    optim.zero_grad(set_to_none=True)
     head.train(); gru.train()
 
     # Initial repo-state embedding @ commit 0 -> h_0 (always repo_state).
@@ -223,9 +227,17 @@ def train_one_repo(
         for task_name, task_pairs in pairs_by_task.items():
             tid = task_to_idx.get(task_name) if task_to_idx else None
             head_out = head(ctx, task_id=tid)
-            inject_lora_weights(base_model, specs, head_out, batch_index=0)
+            # The LLM backpropagates into detached leaf copies of (A, B); their
+            # accumulated grads are pushed through head + GRU once per group.
+            # Same gradients as backpropagating each micro-batch through the
+            # head with retain_graph=True, without keeping every micro-batch's
+            # LLM activations alive until the end of the commit.
+            leaves = {k: {t: v.detach().requires_grad_(True) for t, v in head_out[k].items()}
+                      for k in ("A", "B")}
+            inject_lora_weights(base_model, specs, leaves, batch_index=0)
             prefixes = [p["prefix"] for p in task_pairs]
             targets = [p["target"] for p in task_pairs]
+            group_loss, group_tokens, oom = 0.0, 0, False
             for i in range(0, len(prefixes), lm_micro_batch):
                 j = min(i + lm_micro_batch, len(prefixes))
                 batch = _tokenize_lm_batch(tokenizer, prefixes[i:j], targets[i:j],
@@ -233,12 +245,34 @@ def train_one_repo(
                 if not batch:
                     continue
                 batch = {k: v.to(device) for k, v in batch.items()}
-                out = base_model(**batch)
-                ntok = (batch["labels"] != -100).sum().item()
-                loss = out.loss * ntok
-                loss.backward(retain_graph=True)
-                repo_loss += loss.detach().item()
-                repo_tokens += ntok
+                try:
+                    out = base_model(**batch)
+                    ntok = (batch["labels"] != -100).sum().item()
+                    loss = out.loss * ntok
+                    loss.backward()
+                except torch.OutOfMemoryError:
+                    oom = True
+                    break
+                group_loss += loss.detach().item()
+                group_tokens += ntok
+                del out, loss
+            if oom:
+                # Drop the whole group so no partial gradient reaches the head.
+                out = loss = None
+                torch.cuda.empty_cache()
+                _OOM_SKIPS[0] += 1
+                print(f"  [oom-skip #{_OOM_SKIPS[0]}] repo={row.repo_id} "
+                      f"commit={row.commit_sha[:10]} task={task_name} "
+                      f"n_pairs={len(task_pairs)}", flush=True)
+                continue
+            outs = [head_out[k][t] for k in ("A", "B") for t in head_out[k]
+                    if leaves[k][t].grad is not None]
+            grads = [leaves[k][t].grad for k in ("A", "B") for t in head_out[k]
+                     if leaves[k][t].grad is not None]
+            if outs:
+                torch.autograd.backward(outs, grads, retain_graph=True)
+            repo_loss += group_loss
+            repo_tokens += group_tokens
         if repo_tokens > 0:
             torch.nn.utils.clip_grad_norm_(
                 list(gru.parameters()) + list(head.parameters()),
@@ -420,6 +454,11 @@ def main() -> None:
                          "'task' column selects each example's task.")
     ap.add_argument("--task-dim", type=int, default=64,
                     help="Task-embedding width when multi-task is enabled.")
+    ap.add_argument("--per-layer-head", action="store_true",
+                    help="Generate a separate (A, B) for every layer.")
+    ap.add_argument("--base-rank", type=int, default=0,
+                    help="Rank of a learned input-independent per-layer base LoRA "
+                         "added to the generated one (LoRA rank = rank + base_rank).")
     ap.add_argument("--head-hidden-dim", type=int, default=1024)
     ap.add_argument("--gru-hidden-dim", type=int, default=2048)
     ap.add_argument("--init-checkpoint", default=None,
@@ -509,7 +548,7 @@ def main() -> None:
     specs = get_module_specs(base_model, args.target_modules)
     type_dims = discover_module_types_and_dims(specs)
     print(f"  {len(specs)} target modules, {len(type_dims)} types", flush=True)
-    replace_with_lora(base_model, specs, rank=args.rank, alpha=args.alpha)
+    replace_with_lora(base_model, specs, rank=args.rank + args.base_rank, alpha=args.alpha)
 
     # ---- Hypernet pieces ----
     diff_dim = next(iter(train_by_repo.values()))[0].diff_embedding.shape[0]
@@ -535,6 +574,9 @@ def main() -> None:
         rank=args.rank,
         num_tasks=num_tasks,
         task_dim=args.task_dim,
+        n_layers=max(sp.layer_idx for sp in specs) + 1,
+        per_layer=args.per_layer_head,
+        base_rank=args.base_rank,
     ).to(device)
 
     # ---- Optional warm-start (finetune a prior checkpoint) ----

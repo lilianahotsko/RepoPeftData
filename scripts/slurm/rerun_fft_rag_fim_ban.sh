@@ -6,7 +6,7 @@
 #SBATCH --gres=gpu:h100:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=80G
-#SBATCH --account=rrg-yuntian
+#SBATCH --account=def-yuntian
 
 # Re-run the Table 1 "FFT + RAG" row with the same context calibration applied
 # to the standalone RAG row (FIM-token ban at decode time + un-truncated prefix,
@@ -27,10 +27,15 @@
 # Report the strongest cell, per the paper's rule of tuning each baseline in
 # its own favor.
 #
+# --target-marker appends "\n### Target:\n" after the prompt: FFT is trained
+# on prefix + "\n### Target:\n" + target, and test_finetuned.py prompts it the
+# same way, so without the marker the checkpoint is evaluated off-format.
+#
 #   0 cr plain / 1 cr repo_fim / 2 ir plain / 3 ir repo_fim   (256, k=5)
 #   4 cr plain / 5 cr repo_fim / 6 ir plain / 7 ir repo_fim   (default, k=3)
+#   8 cr plain / 9 cr repo_fim / 10 ir plain / 11 ir repo_fim (default, k=5)
 #
-#   sbatch --array=0-7 scripts/slurm/rerun_fft_rag_fim_ban.sh
+#   sbatch --array=0-11 scripts/slurm/rerun_fft_rag_fim_ban.sh
 
 set -euo pipefail
 source scripts/slurm/common.sh
@@ -43,7 +48,7 @@ export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME/hub}"
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 
-OUT_DIR="${OUT_DIR:-$SCRATCH/FFT_RAG_FIM_BAN}"
+OUT_DIR="${OUT_DIR:-/project/6095632/lhotsko/FFT_RAG_FIM_BAN_MARKER}"
 SPLITS_DIR="${SPLITS_DIR:-$SCRATCH/REPO_DATASET}"
 MODEL_PATH="${MODEL_PATH:-$CKPT_DIR/FFT/final}"
 MAX_INPUT_TOKENS="${MAX_INPUT_TOKENS:-16384}"
@@ -54,8 +59,10 @@ mkdir -p "$OUT_DIR"
 TASK="${SLURM_ARRAY_TASK_ID:-0}"
 if [ "$TASK" -lt 4 ]; then
     CACHE_DIR="$SCRATCH/RAG_CHUNK_CACHE_256"; TOP_K=5; CACHE_TAG="rag256"
-else
+elif [ "$TASK" -lt 8 ]; then
     CACHE_DIR="$SCRATCH/RAG_CHUNK_CACHE";     TOP_K=3; CACHE_TAG="rag"
+else
+    CACHE_DIR="$SCRATCH/RAG_CHUNK_CACHE";     TOP_K=5; CACHE_TAG="rag"
 fi
 
 case "$((TASK % 4))" in
@@ -87,6 +94,7 @@ python baselines/rag/test_rag.py \
     --max-input-tokens "$MAX_INPUT_TOKENS" \
     --max-new-tokens "$MAX_NEW_TOKENS" \
     --prompt-format "$PROMPT_FORMAT" \
+    --target-marker \
     --output "$OUT_JSON"
 
 echo "Done: $(date)"

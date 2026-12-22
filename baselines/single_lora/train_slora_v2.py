@@ -82,6 +82,12 @@ def main() -> None:
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--max-train-rows", type=int, default=0)
+    ap.add_argument("--in-repo-split", default="",
+                    help="Keep only rows with this in_repo_split value (use "
+                         "'train' on commit_parquet_hf_smartcap/qna/train.parquet, "
+                         "which also holds the IR val/test commits).")
+    ap.add_argument("--max-qna-per-commit", type=int, default=0,
+                    help="Randomly keep at most N QnAs per (repo, commit).")
     ap.add_argument("--save-every-steps", type=int, default=2000)
     ap.add_argument("--log-every-steps", type=int, default=25)
     ap.add_argument("--num-workers", type=int, default=2)
@@ -133,7 +139,10 @@ def main() -> None:
     model.print_trainable_parameters()
 
     print(f"Loading QnAs from {args.qna_parquet} ...", flush=True)
-    rows = load_train_qnas(Path(args.qna_parquet), max_rows=args.max_train_rows)
+    rows = load_train_qnas(Path(args.qna_parquet), max_rows=args.max_train_rows,
+                           in_repo_split=args.in_repo_split,
+                           max_qna_per_commit=args.max_qna_per_commit,
+                           seed=args.seed)
     print(f"  -> {len(rows):,} train QnAs", flush=True)
 
     ds = QnaTorchDataset(rows)

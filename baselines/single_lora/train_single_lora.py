@@ -38,10 +38,14 @@ MODEL_NAME = "Qwen/Qwen2.5-Coder-1.5B"
 class PrefixTargetDataCollator(DataCollatorForLanguageModeling):
     """Masks prefix labels; only compute loss on the target part."""
 
-    def __init__(self, tokenizer, target_marker: str = TARGET_MARKER, max_length: int = 2048, **kwargs):
+    def __init__(self, tokenizer, target_marker: str = TARGET_MARKER, max_length: int = 2048,
+                 append_eos: bool = False, **kwargs):
         super().__init__(tokenizer=tokenizer, **kwargs)
         self.target_marker = target_marker
         self.max_length = max_length
+        # pad_token == eos_token, so padding must be masked via attention_mask,
+        # otherwise the appended EOS is masked out with the padding.
+        self.eos_suffix = (tokenizer.eos_token or "") if append_eos else ""
         self.marker_tokens = tokenizer.encode(target_marker, add_special_tokens=False)
         self.marker_with_newline = tokenizer.encode(target_marker + "\n", add_special_tokens=False)
 
@@ -49,7 +53,7 @@ class PrefixTargetDataCollator(DataCollatorForLanguageModeling):
         if isinstance(examples[0], dict):
             formatted_texts = []
             for ex in examples:
-                text = ex["prefix"] + "\n" + self.target_marker + "\n" + ex["target"]
+                text = ex["prefix"] + "\n" + self.target_marker + "\n" + ex["target"] + self.eos_suffix
                 formatted_texts.append(text)
             examples = formatted_texts
 
@@ -59,7 +63,7 @@ class PrefixTargetDataCollator(DataCollatorForLanguageModeling):
                 max_length=self.max_length, return_tensors="pt",
             )
             labels = batch["input_ids"].clone()
-            labels[labels == self.tokenizer.pad_token_id] = -100
+            labels[batch["attention_mask"] == 0] = -100
             batch["labels"] = labels
         else:
             batch = super().__call__(examples)
@@ -171,6 +175,8 @@ def main():
     ap.add_argument("--no-eval", action="store_true",
                     help="Disable in-training eval (avoids OOM at long context)")
     ap.add_argument("--seed", type=int, default=3407)
+    ap.add_argument("--append-eos", action="store_true",
+                    help="Append EOS to every target and train on it, so the adapter learns to stop.")
     args = ap.parse_args()
 
     splits_dir = Path(args.splits_dir).expanduser().resolve()
@@ -252,6 +258,7 @@ def main():
         tokenizer=tokenizer,
         target_marker=TARGET_MARKER,
         max_length=args.max_seq_length,
+        append_eos=args.append_eos,
         mlm=False,
     )
 
@@ -259,6 +266,7 @@ def main():
         output_dir=args.output_dir,
         num_train_epochs=args.epochs,
         per_device_train_batch_size=args.batch_size,
+        per_device_eval_batch_size=1 if args.max_seq_length > 4096 else 8,
         gradient_accumulation_steps=args.grad_accum,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",

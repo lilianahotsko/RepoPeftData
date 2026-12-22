@@ -57,23 +57,71 @@ DEFAULT_QNA = "/scratch/lhotsko/REPO_DATASET/commit_parquet_hf_smartcap/qna/trai
 # Streaming parquet -> in-memory list of {prefix, target} (chars + minimal cols)
 # ---------------------------------------------------------------------------
 
-def load_train_qnas(path: Path, max_rows: int = 0) -> List[Dict[str, str]]:
-    """Stream prefix/target from a v2 QnA parquet, optionally capped."""
+def cap_per_commit(keys: List[tuple], cap: int, rng: random.Random) -> List[int]:
+    """Indices keeping at most ``cap`` random rows per (repo, commit)."""
+    by_key: Dict[tuple, List[int]] = {}
+    for i, k in enumerate(keys):
+        by_key.setdefault(k, []).append(i)
+    keep: List[int] = []
+    for idx in by_key.values():
+        keep.extend(idx if len(idx) <= cap else rng.sample(idx, cap))
+    keep.sort()
+    return keep
+
+
+def load_train_qnas(path: Path, max_rows: int = 0, in_repo_split: str = "",
+                    max_qna_per_commit: int = 0, seed: int = 0, return_keys: bool = False
+                    ):
+    """Stream prefix/target from a v2 QnA parquet, optionally capped.
+
+    ``in_repo_split`` keeps only rows whose ``in_repo_split`` column equals it
+    (commit-level parquets mix train/val/test commits of the IR repos).
+    ``max_qna_per_commit`` randomly keeps at most N rows per (repo, commit).
+    """
     pf = pq.ParquetFile(str(path))
     print(f"[load] {path} -> {pf.metadata.num_rows:,} rows", flush=True)
+    names = set(pf.schema_arrow.names)
+    cols = ["prefix", "target"]
+    if in_repo_split:
+        cols.append("in_repo_split")
+    group_cols = [c for c in ("repo_id", "commit_sha") if c in names]
+    if max_qna_per_commit or return_keys:
+        if len(group_cols) != 2:
+            raise SystemExit("max_qna_per_commit needs repo_id/commit_sha columns")
+        cols += group_cols
     out: List[Dict[str, str]] = []
-    for batch in pf.iter_batches(batch_size=8_192, columns=["prefix", "target"]):
+    keys: List[tuple] = []
+    for batch in pf.iter_batches(batch_size=8_192, columns=cols):
         p = batch.column("prefix").to_pylist()
         t = batch.column("target").to_pylist()
-        for pi, ti in zip(p, t):
+        s = batch.column("in_repo_split").to_pylist() if in_repo_split else None
+        g = (list(zip(batch.column("repo_id").to_pylist(),
+                      batch.column("commit_sha").to_pylist()))
+             if (max_qna_per_commit or return_keys) else None)
+        for j, (pi, ti) in enumerate(zip(p, t)):
+            if s is not None and s[j] != in_repo_split:
+                continue
             if not pi or not ti:
                 continue
             ts = ti.lstrip()
             if not ts or ts.startswith(","):
                 continue
             out.append({"prefix": pi, "target": ti})
-            if max_rows and len(out) >= max_rows:
+            if g is not None:
+                keys.append(g[j])
+            if max_rows and len(out) >= max_rows and not (max_qna_per_commit or return_keys):
                 return out
+    if return_keys:
+        print(f"[load] kept {len(out):,} rows over {len(set(keys)):,} commits "
+              f"(in_repo_split={in_repo_split or '*'}, uncapped)", flush=True)
+        return out, keys
+    if max_qna_per_commit:
+        keep = cap_per_commit(keys, max_qna_per_commit, random.Random(seed))
+        out = [out[i] for i in keep]
+        if max_rows:
+            out = out[:max_rows]
+    print(f"[load] kept {len(out):,} rows (in_repo_split={in_repo_split or '*'}, "
+          f"max_qna_per_commit={max_qna_per_commit or '-'})", flush=True)
     return out
 
 
@@ -148,6 +196,15 @@ def main() -> None:
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--max-train-rows", type=int, default=0)
+    ap.add_argument("--in-repo-split", default="",
+                    help="Keep only rows with this in_repo_split (Code2LoRA-Evo: train).")
+    ap.add_argument("--max-qna-per-commit", type=int, default=0,
+                    help="At most N QnAs per (repo, commit), redrawn every epoch "
+                         "(Code2LoRA-Evo: 8).")
+    ap.add_argument("--resume", action="store_true",
+                    help="Continue from <output-dir>/resume_state.pt if present.")
+    ap.add_argument("--epochs-per-job", type=int, default=0,
+                    help="Train at most this many epochs in this invocation (0 = all).")
     ap.add_argument("--save-every-steps", type=int, default=2000)
     ap.add_argument("--log-every-steps", type=int, default=25)
     ap.add_argument("--num-workers", type=int, default=2)
@@ -160,12 +217,21 @@ def main() -> None:
     device = torch.device(args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu")
     random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
 
-    print(f"Loading model {args.model_name} ...", flush=True)
+    if (out_dir / "final").exists() and args.resume:
+        print(f"{out_dir / 'final'} already exists; nothing to do.", flush=True)
+        return
+    state_path = out_dir / "resume_state.pt"
+    resume = torch.load(state_path, map_location="cpu", weights_only=False) \
+        if args.resume and state_path.exists() else None
+    model_src = (str(out_dir / f"checkpoint-ep{resume['epoch']}") if resume
+                 else args.model_name)
+
+    print(f"Loading model {model_src} ...", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(args.model_name)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     model = AutoModelForCausalLM.from_pretrained(
-        args.model_name, torch_dtype=torch.bfloat16,
+        model_src, torch_dtype=torch.bfloat16,
         attn_implementation="flash_attention_2",
         device_map={"": device},
     )
@@ -176,16 +242,37 @@ def main() -> None:
         p.requires_grad = True
 
     print(f"Loading QnAs from {args.qna_parquet} ...", flush=True)
-    rows = load_train_qnas(Path(args.qna_parquet), max_rows=args.max_train_rows)
+    keys = None
+    if args.max_qna_per_commit:
+        rows, keys = load_train_qnas(Path(args.qna_parquet), in_repo_split=args.in_repo_split,
+                                     return_keys=True)
+    else:
+        rows = load_train_qnas(Path(args.qna_parquet), max_rows=args.max_train_rows,
+                               in_repo_split=args.in_repo_split)
     print(f"  -> {len(rows):,} train QnAs", flush=True)
 
-    ds = QnaTorchDataset(rows)
+    def epoch_rows(epoch: int) -> List[Dict[str, str]]:
+        # Same scheme as Code2LoRA-Evo (train_code2lora_gru_v2.py): at most N QnAs per
+        # commit, redrawn every epoch.
+        if keys is None:
+            return rows
+        keep = cap_per_commit(keys, args.max_qna_per_commit, random.Random(args.seed + epoch))
+        return [rows[i] for i in keep]
+
     collator = LeftTruncLeftPadCollator(tokenizer, max_seq_len=args.max_seq_len)
-    loader = DataLoader(
-        ds, batch_size=args.batch_size, shuffle=True,
-        num_workers=args.num_workers, collate_fn=collator,
-        pin_memory=True, drop_last=True,
-    )
+
+    def make_loader(epoch: int) -> DataLoader:
+        return DataLoader(
+            QnaTorchDataset(epoch_rows(epoch)), batch_size=args.batch_size, shuffle=True,
+            num_workers=args.num_workers, collate_fn=collator,
+            pin_memory=True, drop_last=True,
+        )
+
+    start_epoch = resume["epoch"] + 1 if resume else 0
+    loader = make_loader(start_epoch)
+    epoch_sizes = (resume["epoch_sizes"] if resume else []) + [len(loader.dataset)]
+    print(f"  -> {epoch_sizes[-1]:,} QnAs per epoch "
+          f"(max_qna_per_commit={args.max_qna_per_commit or '-'})", flush=True)
 
     optim = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad],
@@ -198,12 +285,26 @@ def main() -> None:
     print(f"  total_steps={total_steps}  warmup={warmup_steps}", flush=True)
 
     global_step = 0
+    prior_seconds = 0.0
+    if resume:
+        optim.load_state_dict(resume["optim"])
+        sched.load_state_dict(resume["sched"])
+        global_step = resume["global_step"]
+        prior_seconds = resume["train_seconds"]
+        print(f"  resumed after epoch {resume['epoch']} at step {global_step}", flush=True)
+        del resume
     t0 = time.time()
-    for epoch in range(args.epochs):
+    end_epoch = (min(args.epochs, start_epoch + args.epochs_per_job)
+                 if args.epochs_per_job else args.epochs)
+    for epoch in range(start_epoch, end_epoch):
+        if epoch > start_epoch:
+            loader = make_loader(epoch)
+            epoch_sizes.append(len(loader.dataset))
         model.train()
         running_loss = 0.0
         running_tok = 0
         optim.zero_grad(set_to_none=True)
+        torch.manual_seed(args.seed + epoch)
         for it, batch in enumerate(loader):
             if not batch:
                 continue
@@ -211,10 +312,11 @@ def main() -> None:
             out = model(**batch)
             ntok = (batch["labels"] != -100).sum().item()
             loss = out.loss * ntok
-            (loss / args.grad_accum).backward()
+            group_size = min(args.grad_accum, len(loader) - (it // args.grad_accum) * args.grad_accum)
+            (loss / group_size).backward()
             running_loss += loss.detach().item()
             running_tok += ntok
-            if (it + 1) % args.grad_accum == 0:
+            if (it + 1) % args.grad_accum == 0 or it + 1 == len(loader):
                 torch.nn.utils.clip_grad_norm_(
                     [p for p in model.parameters() if p.requires_grad],
                     args.max_grad_norm,
@@ -244,12 +346,26 @@ def main() -> None:
         model.save_pretrained(ep_dir)
         tokenizer.save_pretrained(ep_dir)
         print(f"  [ckpt] end of epoch -> {ep_dir}", flush=True)
+        if epoch + 1 < args.epochs:
+            tmp = state_path.with_suffix(".tmp")
+            torch.save({"optim": optim.state_dict(), "sched": sched.state_dict(),
+                        "global_step": global_step, "epoch": epoch,
+                        "epoch_sizes": epoch_sizes,
+                        "train_seconds": prior_seconds + time.time() - t0}, tmp)
+            tmp.replace(state_path)
+
+    if end_epoch < args.epochs:
+        print(f"Stopping after epoch {end_epoch - 1}; rerun with --resume to continue.")
+        return
 
     final_dir = out_dir / "final"
     final_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(final_dir)
     tokenizer.save_pretrained(final_dir)
-    (out_dir / "training_args.json").write_text(json.dumps(vars(args), indent=2))
+    (out_dir / "training_args.json").write_text(
+        json.dumps({**vars(args), "epoch_sizes": epoch_sizes,
+                    "train_seconds": round(prior_seconds + time.time() - t0, 1)}, indent=2))
+    state_path.unlink(missing_ok=True)
     print(f"\nDone. Final FFT model -> {final_dir}")
 
 
